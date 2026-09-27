@@ -1,52 +1,143 @@
 import 'package:flutter/material.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/collage_photo.dart';
 
+const double _minimumCropSize = 0.01;
+
+Matrix4 photoVisualTransform({
+  required double width,
+  required double height,
+  required double rotation,
+  required bool flipX,
+}) {
+  return Matrix4.identity()
+    ..translateByDouble(width / 2, height / 2, 0, 1)
+    ..rotateZ(rotation)
+    ..scaleByDouble(flipX ? -1.0 : 1.0, 1.0, 1.0, 1.0)
+    ..translateByDouble(-width / 2, -height / 2, 0, 1);
+}
+
+Offset canvasDragDeltaFromGlobalFocalPoints({
+  required Offset previousGlobalFocalPoint,
+  required Offset globalFocalPoint,
+  required double canvasScale,
+}) {
+  if (!canvasScale.isFinite || canvasScale.abs() < 1e-9) {
+    return Offset.zero;
+  }
+  return (globalFocalPoint - previousGlobalFocalPoint) / canvasScale;
+}
+
+Rect photoVisualBounds({
+  required double width,
+  required double height,
+  required Rect cropRect,
+  required double rotation,
+  required bool flipX,
+}) {
+  final croppedSize = Size(
+    width * cropRect.width.clamp(0.0, 1.0),
+    height * cropRect.height.clamp(0.0, 1.0),
+  );
+  return MatrixUtils.transformRect(
+    photoVisualTransform(
+      width: width,
+      height: height,
+      rotation: rotation,
+      flipX: flipX,
+    ),
+    Offset.zero & croppedSize,
+  );
+}
+
 Rect calcCropRect(
   Offset delta,
   bool isLeft,
   bool isTop,
   Rect cropRect,
   double w,
-  double h,
-) {
+  double h, {
+  bool adjustHorizontal = true,
+  bool adjustVertical = true,
+}) {
+  if (w <= 0 || h <= 0) return cropRect;
+
   final dxNorm = delta.dx / w;
   final dyNorm = delta.dy / h;
 
-  double left = cropRect.left;
-  double top = cropRect.top;
-  double right = cropRect.right;
-  double bottom = cropRect.bottom;
+  // Keep the opposite edge fixed while clamping the edge being dragged. The
+  // old implementation swapped edges when a handle crossed its opposite
+  // edge, which made an out-of-bounds drag move or collapse the other side.
+  final currentLeft = cropRect.left.clamp(0.0, 1.0).toDouble();
+  final currentTop = cropRect.top.clamp(0.0, 1.0).toDouble();
+  final currentRight = cropRect.right.clamp(0.0, 1.0).toDouble();
+  final currentBottom = cropRect.bottom.clamp(0.0, 1.0).toDouble();
 
-  if (isLeft) left += dxNorm;
-  if (isTop) top += dyNorm;
-  if (!isLeft) right += dxNorm;
-  if (!isTop) bottom += dyNorm;
+  double left = currentLeft;
+  double top = currentTop;
+  double right = currentRight;
+  double bottom = currentBottom;
 
-  left = left.clamp(0.0, 1.0);
-  top = top.clamp(0.0, 1.0);
-  right = right.clamp(0.0, 1.0);
-  bottom = bottom.clamp(0.0, 1.0);
-
-  if (right < left) {
-    final tmp = right;
-    right = left;
-    left = tmp;
+  if (adjustHorizontal && isLeft) {
+    left = (currentLeft + dxNorm)
+        .clamp(0.0, (currentRight - _minimumCropSize).clamp(0.0, 1.0))
+        .toDouble();
+  } else if (adjustHorizontal) {
+    right = (currentRight + dxNorm)
+        .clamp((currentLeft + _minimumCropSize).clamp(0.0, 1.0), 1.0)
+        .toDouble();
   }
-  if (bottom < top) {
-    final tmp = bottom;
-    bottom = top;
-    top = tmp;
+
+  if (adjustVertical && isTop) {
+    top = (currentTop + dyNorm)
+        .clamp(0.0, (currentBottom - _minimumCropSize).clamp(0.0, 1.0))
+        .toDouble();
+  } else if (adjustVertical) {
+    bottom = (currentBottom + dyNorm)
+        .clamp((currentTop + _minimumCropSize).clamp(0.0, 1.0), 1.0)
+        .toDouble();
   }
 
   return Rect.fromLTRB(left, top, right, bottom);
+}
+
+bool isCropHandleHit(
+  Offset position,
+  Rect cropRect, {
+  double hitSlop = 18.0,
+}) {
+  if (cropRect.isEmpty) return false;
+
+  final expanded = cropRect.inflate(hitSlop);
+  final withinVerticalSpan =
+      position.dy >= expanded.top && position.dy <= expanded.bottom;
+  final withinHorizontalSpan =
+      position.dx >= expanded.left && position.dx <= expanded.right;
+  final nearVerticalEdge = (position.dx - cropRect.left).abs() <= hitSlop ||
+      (position.dx - cropRect.right).abs() <= hitSlop;
+  final nearHorizontalEdge = (position.dy - cropRect.top).abs() <= hitSlop ||
+      (position.dy - cropRect.bottom).abs() <= hitSlop;
+
+  return (nearVerticalEdge && withinVerticalSpan) ||
+      (nearHorizontalEdge && withinHorizontalSpan);
+}
+
+bool shouldStartPhotoScaleGesture({
+  required bool isEditing,
+  required Offset localPosition,
+  required Rect cropRect,
+}) {
+  return !isEditing || !isCropHandleHit(localPosition, cropRect);
 }
 
 List<Widget> buildCropHandles(
   CollagePhotoState item,
   double w,
   double h,
-  void Function(Rect) onUpdateCropRect,
-) {
+  void Function(Rect) onUpdateCropRect, {
+  VoidCallback? onDragStart,
+  VoidCallback? onDragEnd,
+  VoidCallback? onDragCancel,
+}) {
   final handles = <Widget>[];
 
   Widget cornerHandlePaint({
@@ -75,6 +166,7 @@ List<Widget> buildCropHandles(
         alignment: alignment,
         child: GestureDetector(
           behavior: HitTestBehavior.translucent,
+          onPanStart: (_) => onDragStart?.call(),
           onPanUpdate: (details) {
             final newRect = calcCropRect(
               details.delta,
@@ -86,10 +178,55 @@ List<Widget> buildCropHandles(
             );
             onUpdateCropRect(newRect);
           },
+          onPanEnd: (_) => onDragEnd?.call(),
+          onPanCancel: onDragCancel,
           child: SizedBox(
             width: 12,
             height: 12,
             child: cornerHandlePaint(isLeft: isLeft, isTop: isTop),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget edgeWidget({
+    required Alignment alignment,
+    required bool isLeft,
+    required bool isTop,
+    required bool horizontal,
+  }) {
+    return Positioned.fill(
+      child: Align(
+        alignment: alignment,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onPanStart: (_) => onDragStart?.call(),
+          onPanUpdate: (details) {
+            final newRect = calcCropRect(
+              details.delta,
+              isLeft,
+              isTop,
+              item.cropRect,
+              w,
+              h,
+              adjustHorizontal: horizontal,
+              adjustVertical: !horizontal,
+            );
+            onUpdateCropRect(newRect);
+          },
+          onPanEnd: (_) => onDragEnd?.call(),
+          onPanCancel: onDragCancel,
+          child: SizedBox(
+            width: horizontal ? 28 : 18,
+            height: horizontal ? 18 : 28,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: Colors.transparent,
+                border: Border.all(color: Colors.white, width: 1.0),
+                borderRadius: BorderRadius.circular(4),
+              ),
+            ),
           ),
         ),
       ),
@@ -105,6 +242,31 @@ List<Widget> buildCropHandles(
       alignment: Alignment.bottomLeft, isLeft: true, isTop: false));
   handles.add(cornerWidget(
       alignment: Alignment.bottomRight, isLeft: false, isTop: false));
+
+  handles.add(edgeWidget(
+    alignment: Alignment.centerLeft,
+    isLeft: true,
+    isTop: false,
+    horizontal: true,
+  ));
+  handles.add(edgeWidget(
+    alignment: Alignment.centerRight,
+    isLeft: false,
+    isTop: false,
+    horizontal: true,
+  ));
+  handles.add(edgeWidget(
+    alignment: Alignment.topCenter,
+    isLeft: false,
+    isTop: true,
+    horizontal: false,
+  ));
+  handles.add(edgeWidget(
+    alignment: Alignment.bottomCenter,
+    isLeft: false,
+    isTop: false,
+    horizontal: false,
+  ));
 
   return handles;
 }

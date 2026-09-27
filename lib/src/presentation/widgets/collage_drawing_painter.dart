@@ -109,7 +109,7 @@ class CollageDrawingPainter extends CustomPainter {
         ..isAntiAlias = true
         ..blendMode = basePaint.blendMode
         ..color = basePaint.color;
-      canvas.drawLine(a.offset, b.offset, paint);
+      canvas.drawPath(_variableSegmentPath(points, i), paint);
     }
   }
 
@@ -141,7 +141,7 @@ class CollageDrawingPainter extends CustomPainter {
         ..color = basePaint.color.withValues(
           alpha: basePaint.color.a * 0.18,
         );
-      canvas.drawLine(a.offset, b.offset, shadowPaint);
+      canvas.drawPath(_variableSegmentPath(points, i), shadowPaint);
 
       final bodyPaint = Paint()
         ..style = PaintingStyle.stroke
@@ -153,7 +153,7 @@ class CollageDrawingPainter extends CustomPainter {
         ..color = basePaint.color.withValues(
           alpha: (basePaint.color.a * 0.88).clamp(0.0, 1.0),
         );
-      canvas.drawLine(a.offset, b.offset, bodyPaint);
+      canvas.drawPath(_variableSegmentPath(points, i), bodyPaint);
 
       final edgePaint = Paint()
         ..style = PaintingStyle.stroke
@@ -166,7 +166,10 @@ class CollageDrawingPainter extends CustomPainter {
           alpha: basePaint.color.a * 0.28,
         );
       final edgeOffset = normal * wobble;
-      canvas.drawLine(a.offset + edgeOffset, b.offset + edgeOffset, edgePaint);
+      canvas.drawPath(
+        _variableSegmentPath(points, i, offset: edgeOffset),
+        edgePaint,
+      );
     }
   }
 
@@ -193,7 +196,7 @@ class CollageDrawingPainter extends CustomPainter {
           ..color = basePaint.color.withValues(
             alpha: basePaint.color.a * (0.07 + 0.04 / multiplier),
           );
-        canvas.drawLine(a.offset, b.offset, glowPaint);
+        canvas.drawPath(_variableSegmentPath(points, i), glowPaint);
       }
     }
 
@@ -209,7 +212,7 @@ class CollageDrawingPainter extends CustomPainter {
         ..isAntiAlias = true
         ..blendMode = BlendMode.srcOver
         ..color = basePaint.color;
-      canvas.drawLine(a.offset, b.offset, bodyPaint);
+      canvas.drawPath(_variableSegmentPath(points, i), bodyPaint);
 
       final corePaint = Paint()
         ..style = PaintingStyle.stroke
@@ -221,7 +224,7 @@ class CollageDrawingPainter extends CustomPainter {
         ..color = Colors.white.withValues(
           alpha: basePaint.color.a * 0.72,
         );
-      canvas.drawLine(a.offset, b.offset, corePaint);
+      canvas.drawPath(_variableSegmentPath(points, i), corePaint);
     }
   }
 
@@ -303,6 +306,27 @@ class CollageDrawingPainter extends CustomPainter {
     }
     path.lineTo(points.last.dx, points.last.dy);
     return path;
+  }
+
+  static Path _variableSegmentPath(
+    List<_BrushPoint> points,
+    int index, {
+    Offset offset = Offset.zero,
+  }) {
+    final current = points[index].offset + offset;
+    final next = points[index + 1].offset + offset;
+    final start = index == 0
+        ? current
+        : _midpoint(points[index - 1].offset + offset, current);
+    final end = index == points.length - 2 ? next : _midpoint(current, next);
+
+    return Path()
+      ..moveTo(start.dx, start.dy)
+      ..quadraticBezierTo(current.dx, current.dy, end.dx, end.dy);
+  }
+
+  static Offset _midpoint(Offset a, Offset b) {
+    return Offset((a.dx + b.dx) / 2, (a.dy + b.dy) / 2);
   }
 
   @override

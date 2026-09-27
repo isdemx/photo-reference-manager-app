@@ -59,6 +59,16 @@ class CollageTextToolbar extends StatelessWidget {
     Colors.blueAccent,
     Colors.purpleAccent,
     Colors.pinkAccent,
+    Colors.limeAccent,
+    Colors.tealAccent,
+    Colors.lightBlueAccent,
+    Colors.deepPurpleAccent,
+    Colors.amberAccent,
+    Colors.deepOrangeAccent,
+    Colors.brown,
+    Colors.grey,
+    Colors.blueGrey,
+    Color(0xFF6DFF7C),
   ];
 
   @override
@@ -67,9 +77,23 @@ class CollageTextToolbar extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Material(
-      color: colors.surface.withValues(alpha: isDark ? 0.94 : 0.97),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      color: Colors.transparent,
+      child: Container(
+        decoration: BoxDecoration(
+          color: colors.surface.withValues(alpha: isDark ? 0.78 : 0.86),
+          borderRadius: BorderRadius.circular(16),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: isDark ? 0.18 : 0.08),
+              blurRadius: 12,
+              offset: const Offset(0, 4),
+            ),
+          ],
+        ),
+        padding: EdgeInsets.symmetric(
+          horizontal: 8,
+          vertical: isMobile ? 2 : 6,
+        ),
         child: LayoutBuilder(
           builder: (context, constraints) {
             final compact = constraints.maxWidth < 760;
@@ -135,17 +159,25 @@ class CollageTextToolbar extends StatelessWidget {
               onChanged: onFontFamilyChanged,
             );
 
-            final swatches = Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                for (final swatch in _swatches)
-                  _ColorSwatch(
-                    color: swatch,
-                    selected: swatch.toARGB32() == color.toARGB32(),
-                    onTap: () => onColorChanged(swatch),
-                  ),
-              ],
+            final swatches = SizedBox(
+              width: isMobile ? double.infinity : 248,
+              height: 26,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                physics: const BouncingScrollPhysics(),
+                child: Row(
+                  children: [
+                    for (final swatch in _swatches) ...[
+                      _ColorSwatch(
+                        color: swatch,
+                        selected: swatch.toARGB32() == color.toARGB32(),
+                        onTap: () => onColorChanged(swatch),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                  ],
+                ),
+              ),
             );
 
             final sliders = [
@@ -173,60 +205,28 @@ class CollageTextToolbar extends StatelessWidget {
             ];
 
             if (isMobile) {
-              final sliderTheme = SliderTheme.of(context).copyWith(
-                trackHeight: 4,
-                activeTrackColor: colors.text,
-                inactiveTrackColor: colors.border,
-                thumbColor: colors.text,
-                overlayColor: colors.text.withValues(alpha: 0.12),
-                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
-                overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
-              );
-
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
+              return Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Expanded(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              fontPicker,
-                              const SizedBox(width: 6),
-                              ...controls.map((w) => Padding(
-                                    padding: const EdgeInsets.only(right: 4),
-                                    child: w,
-                                  )),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        swatches,
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
                   SizedBox(
-                    width: 34,
-                    height: 138,
-                    child: RotatedBox(
-                      quarterTurns: 3,
-                      child: SliderTheme(
-                        data: sliderTheme,
-                        child: Slider(
-                          min: 2,
-                          max: 24,
-                          divisions: 44,
-                          value: fontSize.clamp(2, 24),
-                          onChanged: onFontSizeChanged,
-                        ),
+                    width: double.infinity,
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      physics: const BouncingScrollPhysics(),
+                      child: Row(
+                        children: [
+                          fontPicker,
+                          const SizedBox(width: 6),
+                          ...controls.map((w) => Padding(
+                                padding: const EdgeInsets.only(right: 5),
+                                child: w,
+                              )),
+                        ],
                       ),
                     ),
                   ),
+                  const SizedBox(height: 4),
+                  swatches,
                 ],
               );
             }
@@ -410,15 +410,16 @@ class _TextToggleButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.appThemeColors;
+    final touchSized = MediaQuery.sizeOf(context).shortestSide < 600;
     return Tooltip(
       message: tooltip,
       waitDuration: const Duration(milliseconds: 350),
       child: InkResponse(
         onTap: onTap,
-        radius: 18,
+        radius: touchSized ? 24 : 18,
         child: Container(
-          width: 24,
-          height: 24,
+          width: touchSized ? 32 : 24,
+          height: touchSized ? 32 : 24,
           decoration: BoxDecoration(
             color: selected
                 ? colors.text.withValues(alpha: 0.92)
@@ -431,7 +432,7 @@ class _TextToggleButton extends StatelessWidget {
           alignment: Alignment.center,
           child: Icon(
             icon,
-            size: 14,
+            size: touchSized ? 18 : 14,
             color: selected ? colors.surface : colors.text,
           ),
         ),

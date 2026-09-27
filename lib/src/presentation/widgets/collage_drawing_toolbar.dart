@@ -80,6 +80,16 @@ class CollageDrawingToolbar extends StatelessWidget {
     Colors.blueAccent,
     Colors.purpleAccent,
     Colors.pinkAccent,
+    Colors.limeAccent,
+    Colors.tealAccent,
+    Colors.lightBlueAccent,
+    Colors.deepPurpleAccent,
+    Colors.amberAccent,
+    Colors.deepOrangeAccent,
+    Colors.brown,
+    Colors.grey,
+    Colors.blueGrey,
+    Color(0xFF6DFF7C),
   ];
 
   @override
@@ -87,9 +97,23 @@ class CollageDrawingToolbar extends StatelessWidget {
     final colors = context.appThemeColors;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Material(
-      color: colors.surface.withValues(alpha: isDark ? 0.94 : 0.97),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      color: Colors.transparent,
+      child: Container(
+        decoration: BoxDecoration(
+          color: colors.surface.withValues(alpha: isDark ? 0.78 : 0.86),
+          borderRadius: BorderRadius.circular(16),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: isDark ? 0.18 : 0.08),
+              blurRadius: 12,
+              offset: const Offset(0, 4),
+            ),
+          ],
+        ),
+        padding: EdgeInsets.symmetric(
+          horizontal: 8,
+          vertical: isMobile ? 2 : 6,
+        ),
         child: LayoutBuilder(
           builder: (context, constraints) {
             final compact = constraints.maxWidth < 760;
@@ -97,6 +121,7 @@ class CollageDrawingToolbar extends StatelessWidget {
               _ToolModeButton(
                 icon: Icons.edit,
                 tooltip: 'Pencil',
+                isMobile: isMobile,
                 selected: !isBrush &&
                     !isGraffiti &&
                     !isNeon &&
@@ -109,42 +134,50 @@ class CollageDrawingToolbar extends StatelessWidget {
               _ToolModeButton(
                 icon: Icons.brush,
                 tooltip: 'Brush',
+                isMobile: isMobile,
                 selected: isBrush && !isEraser && !isSelect,
                 onTap: onSelectBrush,
               ),
-              _ToolModeButton(
-                icon: Icons.format_paint,
-                tooltip: 'Graffiti',
-                selected: isGraffiti && !isEraser && !isSelect,
-                onTap: onSelectGraffiti,
-              ),
+              if (!isMobile)
+                _ToolModeButton(
+                  icon: Icons.format_paint,
+                  tooltip: 'Graffiti',
+                  isMobile: isMobile,
+                  selected: isGraffiti && !isEraser && !isSelect,
+                  onTap: onSelectGraffiti,
+                ),
               _ToolModeButton(
                 icon: Icons.auto_awesome,
                 tooltip: 'Neon brush',
+                isMobile: isMobile,
                 selected: isNeon && !isEraser && !isSelect,
                 onTap: onSelectNeon,
               ),
               _ToolModeButton(
                 icon: Icons.border_color,
                 tooltip: 'Highlighter',
+                isMobile: isMobile,
                 selected: isHighlighter && !isEraser && !isSelect,
                 onTap: onSelectHighlighter,
               ),
               _ToolModeButton(
                 icon: Icons.arrow_forward,
                 tooltip: 'Arrow',
+                isMobile: isMobile,
                 selected: isArrow && !isEraser && !isSelect,
                 onTap: onSelectArrow,
               ),
               _ToolModeButton(
                 icon: Icons.auto_fix_off,
                 tooltip: 'Eraser',
+                isMobile: isMobile,
                 selected: isEraser && !isSelect,
                 onTap: onSelectEraser,
               ),
               _ToolModeButton(
                 icon: Icons.select_all,
                 tooltip: 'Select drawing',
+                isMobile: isMobile,
                 selected: isSelect,
                 onTap: onSelectArea,
               ),
@@ -191,18 +224,26 @@ class CollageDrawingToolbar extends StatelessWidget {
               ),
             ];
 
-            final swatches = Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                for (final swatch in _swatches)
-                  _ColorSwatch(
-                    color: swatch,
-                    selected:
-                        !isEraser && swatch.toARGB32() == color.toARGB32(),
-                    onTap: () => onColorChanged(swatch),
-                  ),
-              ],
+            final swatches = SizedBox(
+              width: isMobile ? double.infinity : 248,
+              height: 26,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                physics: const BouncingScrollPhysics(),
+                child: Row(
+                  children: [
+                    for (final swatch in _swatches) ...[
+                      _ColorSwatch(
+                        color: swatch,
+                        selected:
+                            !isEraser && swatch.toARGB32() == color.toARGB32(),
+                        onTap: () => onColorChanged(swatch),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                  ],
+                ),
+              ),
             );
 
             final sliders = [
@@ -212,7 +253,7 @@ class CollageDrawingToolbar extends StatelessWidget {
                 min: 1,
                 max: 18,
                 divisions: 34,
-                centerValue: 2,
+                centerValue: 3,
                 format: (v) => v.round().toString(),
                 onChanged: onWidthChanged,
               ),
@@ -229,58 +270,26 @@ class CollageDrawingToolbar extends StatelessWidget {
             ];
 
             if (isMobile) {
-              final sliderTheme = SliderTheme.of(context).copyWith(
-                trackHeight: 4,
-                activeTrackColor: colors.text,
-                inactiveTrackColor: colors.border,
-                thumbColor: colors.text,
-                overlayColor: colors.text.withValues(alpha: 0.12),
-                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
-                overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
-              );
-
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
+              return Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Expanded(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: controls
-                                .map((w) => Padding(
-                                      padding: const EdgeInsets.only(right: 4),
-                                      child: w,
-                                    ))
-                                .toList(),
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        swatches,
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
                   SizedBox(
-                    width: 34,
-                    height: 138,
-                    child: RotatedBox(
-                      quarterTurns: 3,
-                      child: SliderTheme(
-                        data: sliderTheme,
-                        child: Slider(
-                          min: 1,
-                          max: 18,
-                          divisions: 34,
-                          value: width.clamp(1, 18),
-                          onChanged: onWidthChanged,
-                        ),
+                    width: double.infinity,
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      physics: const BouncingScrollPhysics(),
+                      child: Row(
+                        children: controls
+                            .map((w) => Padding(
+                                  padding: const EdgeInsets.only(right: 5),
+                                  child: w,
+                                ))
+                            .toList(),
                       ),
                     ),
                   ),
+                  const SizedBox(height: 4),
+                  swatches,
                 ],
               );
             }
@@ -383,12 +392,14 @@ class _ToolModeButton extends StatelessWidget {
   const _ToolModeButton({
     required this.icon,
     required this.tooltip,
+    required this.isMobile,
     required this.selected,
     required this.onTap,
   });
 
   final IconData icon;
   final String tooltip;
+  final bool isMobile;
   final bool selected;
   final VoidCallback onTap;
 
@@ -400,10 +411,10 @@ class _ToolModeButton extends StatelessWidget {
       waitDuration: const Duration(milliseconds: 350),
       child: InkResponse(
         onTap: onTap,
-        radius: 18,
+        radius: isMobile ? 24 : 18,
         child: Container(
-          width: 24,
-          height: 24,
+          width: isMobile ? 32 : 24,
+          height: isMobile ? 32 : 24,
           decoration: BoxDecoration(
             color: selected
                 ? appColors.text.withValues(alpha: 0.92)
@@ -416,7 +427,7 @@ class _ToolModeButton extends StatelessWidget {
           alignment: Alignment.center,
           child: Icon(
             icon,
-            size: 14,
+            size: isMobile ? 18 : 14,
             color: selected ? appColors.surface : appColors.text,
           ),
         ),

@@ -93,80 +93,61 @@ class MacosTopBar extends StatelessWidget implements PreferredSizeWidget {
     final navHistory = NavigationHistoryService.instance;
     return SafeArea(
       bottom: false,
-      child: GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onDoubleTap: _toggleMaximize,
-        child: Stack(
-          children: [
-            DragToMoveArea(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: MacosPalette.topBar(context),
-                  border: Border(
-                    bottom: BorderSide(
-                      color: MacosPalette.border(context),
-                      width: 1,
-                    ),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: MacosPalette.topBar(context),
+          border: Border(
+            bottom: BorderSide(
+              color: MacosPalette.border(context),
+              width: 1,
+            ),
+          ),
+        ),
+        child: SizedBox(
+          height: barHeight,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(leftInset, 4, 14, 4),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: Row(
+                    children: [
+                      _TopBarIcon(
+                        icon: Iconsax.sidebar_left,
+                        onTap: onToggleSidebar,
+                      ),
+                      const SizedBox(width: 8),
+                      _TopBarIcon(
+                        icon: CupertinoIcons.arrow_up_right_square,
+                        onTap: onOpenNewWindow,
+                      ),
+                      const SizedBox(width: 8),
+                      ValueListenableBuilder<int>(
+                        valueListenable: navHistory.revision,
+                        builder: (_, __, ___) => _TopBarIcon(
+                          icon: Icons.arrow_back_rounded,
+                          onTap: onBack,
+                          enabled: canGoBack && navHistory.canGoBack(context),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      ValueListenableBuilder<int>(
+                        valueListenable: navHistory.revision,
+                        builder: (_, __, ___) => _TopBarIcon(
+                          icon: Icons.arrow_forward_rounded,
+                          onTap: onForward,
+                          enabled: canGoForward && navHistory.canGoForward(),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: DragToMoveArea(child: SizedBox.expand()),
+                      ),
+                    ],
                   ),
                 ),
-                child: const SizedBox(height: barHeight),
-              ),
-            ),
-            Positioned.fill(
-              child: Padding(
-                padding: EdgeInsets.fromLTRB(leftInset, 4, 14, 4),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    _TopBarIcon(
-                      icon: Iconsax.sidebar_left,
-                      onTap: onToggleSidebar,
-                    ),
-                    const SizedBox(width: 8),
-                    _TopBarIcon(
-                      icon: CupertinoIcons.arrow_up_right_square,
-                      onTap: onOpenNewWindow,
-                    ),
-                    const SizedBox(width: 8),
-                    ValueListenableBuilder<int>(
-                      valueListenable: navHistory.revision,
-                      builder: (_, __, ___) => _TopBarIcon(
-                        icon: Icons.arrow_back_rounded,
-                        onTap: onBack,
-                        enabled: canGoBack && navHistory.canGoBack(context),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    ValueListenableBuilder<int>(
-                      valueListenable: navHistory.revision,
-                      builder: (_, __, ___) => _TopBarIcon(
-                        icon: Icons.arrow_forward_rounded,
-                        onTap: onForward,
-                        enabled: canGoForward && navHistory.canGoForward(),
-                      ),
-                    ),
-                    const Spacer(),
-                    _TopBarIcon(icon: Iconsax.add, onTap: onUpload),
-                    const SizedBox(width: 8),
-                    _TopBarIcon(icon: Iconsax.gallery, onTap: onAllPhotos),
-                    const SizedBox(width: 8),
-                    _TopBarIcon(icon: Iconsax.grid_3, onTap: onCollages),
-                    const SizedBox(width: 8),
-                    _TopBarIcon(icon: Iconsax.tag_2, onTap: onTags),
-                    const SizedBox(width: 8),
-                    _TopBarIcon(icon: Iconsax.setting_2, onTap: onSettings),
-                    if (rightAfterSettings != null) ...[
-                      const SizedBox(width: 8),
-                      rightAfterSettings!,
-                    ],
-                  ],
-                ),
-              ),
-            ),
-            IgnorePointer(
-              ignoring: centerActions == null,
-              child: Center(
-                child: Row(
+                Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(title, style: MacosTypography.title(context)),
@@ -180,9 +161,35 @@ class MacosTopBar extends StatelessWidget implements PreferredSizeWidget {
                     ],
                   ],
                 ),
-              ),
+                Expanded(
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: DragToMoveArea(child: SizedBox.expand()),
+                      ),
+                      const SizedBox(width: 8),
+                      _TopBarIcon(icon: Iconsax.add, onTap: onUpload),
+                      const SizedBox(width: 8),
+                      _TopBarIcon(
+                        icon: Iconsax.gallery,
+                        onTap: onAllPhotos,
+                      ),
+                      const SizedBox(width: 8),
+                      _TopBarIcon(icon: Iconsax.grid_3, onTap: onCollages),
+                      const SizedBox(width: 8),
+                      _TopBarIcon(icon: Iconsax.tag_2, onTap: onTags),
+                      const SizedBox(width: 8),
+                      _TopBarIcon(icon: Iconsax.setting_2, onTap: onSettings),
+                      if (rightAfterSettings != null) ...[
+                        const SizedBox(width: 8),
+                        rightAfterSettings!,
+                      ],
+                    ],
+                  ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );
@@ -259,18 +266,6 @@ double _macosLeftInset() {
     return 82;
   }
   return 16;
-}
-
-Future<void> _toggleMaximize() async {
-  if (kIsWeb || !Platform.isMacOS) return;
-  try {
-    final isMax = await windowManager.isMaximized();
-    if (isMax) {
-      await windowManager.unmaximize();
-    } else {
-      await windowManager.maximize();
-    }
-  } catch (_) {}
 }
 
 class MacosSectionHeader extends StatelessWidget {

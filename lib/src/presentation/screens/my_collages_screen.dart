@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -38,6 +39,9 @@ class _MyCollagesScreenState extends State<MyCollagesScreen> {
   static const double _minTileWidth = 120;
   static const double _maxTileWidth = 360;
   bool _sidebarOpen = true;
+  final _searchController = TextEditingController();
+  Timer? _searchDebounce;
+  String _searchQuery = '';
 
   bool get _isDesktop => isDesktopPlatform;
 
@@ -46,6 +50,21 @@ class _MyCollagesScreenState extends State<MyCollagesScreen> {
     super.initState();
     _loadSidebarPref();
     _loadSupportDir();
+  }
+
+  @override
+  void dispose() {
+    _searchDebounce?.cancel();
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  void _onSearchChanged(String value) {
+    _searchDebounce?.cancel();
+    _searchDebounce = Timer(const Duration(milliseconds: 180), () {
+      if (!mounted) return;
+      setState(() => _searchQuery = value.trim().toLowerCase());
+    });
   }
 
   Future<void> _loadSidebarPref() async {
@@ -116,7 +135,8 @@ class _MyCollagesScreenState extends State<MyCollagesScreen> {
 
   PreferredSizeWidget _desktopTopBar() {
     final navHistory = NavigationHistoryService.instance;
-    return MacosTopBar(
+    final useSecondRow = MediaQuery.sizeOf(context).width < 900;
+    final topBar = MacosTopBar(
       onToggleSidebar: _toggleSidebar,
       onOpenNewWindow: () {
         WindowService.openWindow(
@@ -141,6 +161,31 @@ class _MyCollagesScreenState extends State<MyCollagesScreen> {
       onTags: () => Navigator.pushNamed(context, '/all_tags'),
       onSettings: _openSettings,
       title: 'Collages',
+      centerActions: useSecondRow ? null : _buildTopBarControls(compact: true),
+    );
+
+    if (!useSecondRow) return topBar;
+
+    return PreferredSize(
+      preferredSize: const Size.fromHeight(MacosTopBar.barHeight + 32),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(height: MacosTopBar.barHeight, child: topBar),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              color: MacosPalette.topBar(context),
+              border: Border(
+                bottom: BorderSide(color: context.appThemeColors.border),
+              ),
+            ),
+            child: SizedBox(
+              height: 32,
+              child: Center(child: _buildTopBarControls(compact: true)),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -183,9 +228,151 @@ class _MyCollagesScreenState extends State<MyCollagesScreen> {
       );
     }
     return Scaffold(
-      appBar: AppBar(title: const Text('All Collages')),
+      appBar: AppBar(
+        title: const Text('Collages'),
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(38),
+          child: SizedBox(
+            height: 38,
+            child: Center(child: _buildTopBarControls(compact: false)),
+          ),
+        ),
+      ),
       body: body,
       floatingActionButton: floatingActionButton,
+    );
+  }
+
+  Widget _buildTopBarControls({required bool compact}) {
+    final colors = context.appThemeColors;
+    final textSize = _isDesktop ? 12.0 : 13.0;
+    final gap = compact ? 6.0 : 8.0;
+    final targetWidth = compact ? 288.0 : 356.0;
+    final availableWidth = (MediaQuery.sizeOf(context).width - 24)
+        .clamp(208.0, targetWidth)
+        .toDouble();
+    final sliderWidth = (availableWidth * (compact ? 0.36 : 0.34))
+        .clamp(compact ? 80.0 : 92.0, compact ? 112.0 : 138.0)
+        .toDouble();
+    final searchWidth = availableWidth - gap - sliderWidth;
+    final sliderTheme = SliderTheme.of(context).copyWith(
+      trackHeight: 2,
+      activeTrackColor: colors.accent.withValues(alpha: 0.75),
+      inactiveTrackColor: colors.subtle.withValues(alpha: 0.24),
+      thumbColor: colors.text.withValues(alpha: 0.82),
+      overlayColor: colors.accent.withValues(alpha: 0.10),
+      thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5.5),
+      overlayShape: const RoundSliderOverlayShape(overlayRadius: 10),
+    );
+
+    final fieldHeight = compact ? 24.0 : 32.0;
+    final iconBox = compact ? 26.0 : 30.0;
+    final radius = BorderRadius.circular(compact ? 12 : 14);
+    final noBorder = OutlineInputBorder(
+      borderRadius: radius,
+      borderSide: BorderSide.none,
+    );
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SizedBox(
+          width: searchWidth,
+          height: fieldHeight,
+          child: TextField(
+            controller: _searchController,
+            onChanged: _onSearchChanged,
+            style: TextStyle(
+              color: colors.text,
+              fontSize: compact ? 11 : textSize,
+            ),
+            cursorColor: colors.accent,
+            decoration: InputDecoration(
+              hintText: 'Search collages',
+              hintStyle: TextStyle(
+                color: colors.subtle,
+                fontSize: compact ? 11 : textSize,
+              ),
+              prefixIcon: Icon(
+                Iconsax.search_normal_1,
+                size: compact ? 13 : 15,
+                color: colors.subtle,
+              ),
+              prefixIconConstraints: BoxConstraints(
+                minWidth: iconBox,
+                minHeight: fieldHeight,
+              ),
+              suffixIcon: _searchController.text.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: 'Clear search',
+                      padding: EdgeInsets.zero,
+                      constraints: BoxConstraints(
+                        minWidth: iconBox,
+                        minHeight: fieldHeight,
+                      ),
+                      icon: Icon(
+                        Icons.close,
+                        size: compact ? 13 : 15,
+                        color: colors.subtle,
+                      ),
+                      onPressed: () {
+                        _searchController.clear();
+                        _onSearchChanged('');
+                        setState(() {});
+                      },
+                    ),
+              suffixIconConstraints: BoxConstraints(
+                minWidth: iconBox,
+                minHeight: fieldHeight,
+              ),
+              filled: true,
+              fillColor: colors.surface.withValues(alpha: 0.72),
+              isDense: true,
+              contentPadding: EdgeInsets.symmetric(
+                horizontal: compact ? 8 : 10,
+                vertical: compact ? 4 : 7,
+              ),
+              border: noBorder,
+              enabledBorder: noBorder,
+              focusedBorder: noBorder,
+            ),
+          ),
+        ),
+        SizedBox(width: gap),
+        Tooltip(
+          message: 'Thumbnail size',
+          child: SizedBox(
+            width: sliderWidth,
+            height: fieldHeight,
+            child: Row(
+              children: [
+                Icon(
+                  Iconsax.search_zoom_in,
+                  size: compact ? 12 : 14,
+                  color: colors.subtle,
+                ),
+                Expanded(
+                  child: SliderTheme(
+                    data: sliderTheme,
+                    child: Slider(
+                      min: _minTileWidth,
+                      max: _maxTileWidth,
+                      value: _tileWidth,
+                      onChanged: (v) => setState(() => _tileWidth = v),
+                    ),
+                  ),
+                ),
+                Icon(
+                  Iconsax.search_zoom_out,
+                  size: compact ? 12 : 14,
+                  color: colors.subtle,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -213,6 +400,9 @@ class _MyCollagesScreenState extends State<MyCollagesScreen> {
                 final veryOld = DateTime.fromMillisecondsSinceEpoch(0);
                 final collages = state.collages
                     .where((c) => showPrivate || c.isPrivate != true)
+                    .where((c) =>
+                        _searchQuery.isEmpty ||
+                        c.title.toLowerCase().contains(_searchQuery))
                     .toList()
                   ..sort((a, b) {
                     final aDate = (a.dateUpdated ?? a.dateCreated) ?? veryOld;
@@ -221,14 +411,16 @@ class _MyCollagesScreenState extends State<MyCollagesScreen> {
                   });
 
                 return _buildPageScaffold(
-                  body: collages.isEmpty
-                      ? const Center(
-                          child: Text('No collages yet'),
-                        )
-                      : Column(
-                          children: [
-                            Expanded(
-                              child: LayoutBuilder(
+                  body: Column(
+                    children: [
+                      Expanded(
+                        child: collages.isEmpty
+                            ? Center(
+                                child: Text(_searchQuery.isEmpty
+                                    ? 'No collages yet'
+                                    : 'No collages match your search'),
+                              )
+                            : LayoutBuilder(
                                 builder: (context, constraints) {
                                   // Wrap сам переносит элементы по ширине
                                   final horizontalPadding = 12.0;
@@ -315,40 +507,9 @@ class _MyCollagesScreenState extends State<MyCollagesScreen> {
                                   );
                                 },
                               ),
-                            ),
-
-                            // Нижняя панель — слайдер масштаба
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 16, vertical: 10),
-                              decoration: BoxDecoration(
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .surface
-                                    .withOpacity(0.9),
-                                border: Border(
-                                  top: BorderSide(
-                                      color: Colors.black.withOpacity(0.08)),
-                                ),
-                              ),
-                              child: Row(
-                                children: [
-                                  const Icon(Iconsax.search_zoom_in, size: 18),
-                                  Expanded(
-                                    child: Slider(
-                                      min: _minTileWidth,
-                                      max: _maxTileWidth,
-                                      value: _tileWidth,
-                                      onChanged: (v) =>
-                                          setState(() => _tileWidth = v),
-                                    ),
-                                  ),
-                                  const Icon(Iconsax.search_zoom_out, size: 18),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
+                      ),
+                    ],
+                  ),
                   floatingActionButton: Padding(
                     padding: const EdgeInsets.only(right: 8, bottom: 4),
                     child: DecoratedBox(

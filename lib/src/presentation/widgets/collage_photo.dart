@@ -49,6 +49,7 @@ import 'package:photographers_reference_app/src/presentation/widgets/video_contr
 import 'package:photographers_reference_app/src/presentation/widgets/video_surface_widget.dart';
 
 import 'package:photographers_reference_app/src/services/window_service.dart';
+import 'package:photographers_reference_app/src/utils/collage_added_photo_layout.dart';
 import 'package:photographers_reference_app/src/utils/edit_build_crop_handlers.dart';
 import 'package:photographers_reference_app/src/utils/edit_combined_color_filter.dart';
 import 'package:photographers_reference_app/src/utils/longpress_vibrating.dart';
@@ -85,6 +86,7 @@ class CollagePhotoState {
   /// Начальный масштаб при onScaleStart (плавный зум)
   double? baseScaleOnGesture;
   Offset? baseOffsetOnGesture;
+  Offset? baseCanvasFocalOnGesture;
 
   /// "Базовые" размеры (без учёта scale)
   double baseWidth;
@@ -259,6 +261,40 @@ class TransformMath {
       ..scale(scale);
   }
 
+  static Matrix4 trackpadCanvasPan({
+    required Matrix4 current,
+    required Offset panDelta,
+    required double gestureScale,
+    required bool itemGestureActive,
+  }) {
+    if (itemGestureActive || gestureScale != 1.0 || panDelta == Offset.zero) {
+      return current;
+    }
+    return current.clone()..translateByDouble(panDelta.dx, panDelta.dy, 0, 1);
+  }
+
+  static PhotoGestureTransform photoScaleAroundFocal({
+    required double startScale,
+    required Offset startOffset,
+    required Offset startCanvasFocalPoint,
+    required Offset currentCanvasFocalPoint,
+    required double gestureScale,
+    required double minScale,
+    required double maxScale,
+  }) {
+    if (!startScale.isFinite || startScale <= 0) {
+      return PhotoGestureTransform(scale: startScale, offset: startOffset);
+    }
+    final safeGestureScale =
+        gestureScale.isFinite && gestureScale > 0 ? gestureScale : 1.0;
+    final nextScale =
+        (startScale * safeGestureScale).clamp(minScale, maxScale).toDouble();
+    final scaleRatio = nextScale / startScale;
+    final anchoredVector = startCanvasFocalPoint - startOffset;
+    final nextOffset = currentCanvasFocalPoint - anchoredVector * scaleRatio;
+    return PhotoGestureTransform(scale: nextScale, offset: nextOffset);
+  }
+
   /// Зум к абсолютному scale вокруг focalPoint.
   static Matrix4 zoomToScale({
     required Matrix4 current,
@@ -279,6 +315,13 @@ class TransformMath {
 
     return zoom * current;
   }
+}
+
+class PhotoGestureTransform {
+  final double scale;
+  final Offset offset;
+
+  const PhotoGestureTransform({required this.scale, required this.offset});
 }
 
 /// D) Overview grid helper.
@@ -778,7 +821,9 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
   List<double> _originalScales = <double>[];
 
   bool _isItemScaleGestureActive = false;
-  bool _isTrackpadPanZoomActive = false;
+  Offset? _itemDragLastGlobalFocalPoint;
+  bool _isCropHandleGestureActive = false;
+  bool _scaleGestureBlockedByCropHandle = false;
   bool _fullscreenBottomHoverLeft = false;
   bool _fullscreenBottomHoverRight = false;
   bool _iosCollageControlsExpanded = false;
@@ -868,6 +913,8 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     setState(() {
       _controller.clearEditing();
       _isItemScaleGestureActive = false;
+      _isCropHandleGestureActive = false;
+      _scaleGestureBlockedByCropHandle = false;
       _draggingIndex = null;
       _draggingTextItemId = null;
       _deleteHover = false;
@@ -931,7 +978,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
   final List<CollageDrawingStroke> _drawingStrokes = <CollageDrawingStroke>[];
   bool _drawingMode = false;
   Color _drawingColor = Colors.white;
-  double _drawingWidth = 2.0;
+  double _drawingWidth = 3.0;
   double _drawingOpacity = 1.0;
   bool _drawingEraser = false;
   int _drawingTool = CollageDrawingStroke.toolPencil;
@@ -951,6 +998,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
   final TextEditingController _textEditingController = TextEditingController();
   final FocusNode _textFocusNode = FocusNode();
   String? _activeTextItemId;
+  bool _ignoreNextCanvasTap = false;
 
   Size _canvasViewportSize = Size.zero;
   static const double _videoControlsHeight = 34.0;
@@ -1067,15 +1115,9 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
   void _applyInitialLayoutForSelectedPhotos() {
     if (_items.isEmpty) return;
 
+    _layoutNewPhotoBatch(_items);
     if (_items.length == 1) {
-      final item = _items.first;
-      _fitAndCenterFirstItem(item);
       _activeItemIndex = 0;
-    } else {
-      for (int i = 0; i < _items.length; i++) {
-        final it = _items[i];
-        it.offset = _cascadeOffsetForIndex(i, it);
-      }
     }
 
     for (int i = 0; i < _items.length; i++) {
@@ -1436,35 +1478,9 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
       }
     }
 
-    final canvasWidth = MediaQuery.of(context).size.width;
-    final canvasHeight = MediaQuery.of(context).size.height;
-
+    _layoutNewPhotoBatch(_items);
     if (_items.length == 1) {
-      final item = _items.first;
-
-      final photoAspect = item.baseWidth / item.baseHeight;
-      final screenAspect = canvasWidth / canvasHeight;
-
-      double scale;
-      if (photoAspect > screenAspect) {
-        scale = canvasWidth / item.baseWidth;
-      } else {
-        scale = canvasHeight / item.baseHeight;
-      }
-
-      final newWidth = item.baseWidth * scale;
-      final newHeight = item.baseHeight * scale;
-
-      item.offset =
-          Offset((canvasWidth - newWidth) / 2, (canvasHeight - newHeight) / 2);
-      item.scale = scale;
-
       _activeItemIndex = 0;
-    } else {
-      for (int i = 0; i < _items.length; i++) {
-        final it = _items[i];
-        it.offset = _cascadeOffsetForIndex(i, it);
-      }
     }
 
     for (int i = 0; i < _items.length; i++) {
@@ -1846,13 +1862,11 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                 child: PhotoPickerWidget(
                   onPhotoSelected: (result) {
                     Navigator.pop(context);
-                    _addPickedToCollage(result, cascadeIndex: 0);
+                    _addPickedToCollage(<PhotoPickResult>[result]);
                   },
                   onMultiSelectDone: (List<PhotoPickResult> list) {
                     Navigator.pop(context);
-                    for (int i = 0; i < list.length; i++) {
-                      _addPickedToCollage(list[i], cascadeIndex: i);
-                    }
+                    _addPickedToCollage(list);
                   },
                 ),
               ),
@@ -1863,58 +1877,52 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     );
   }
 
-  void _addPickedToCollage(
-    PhotoPickResult result, {
-    required int cascadeIndex,
-  }) {
-    _registerPhoto(result.photo);
-    _pickContexts.putIfAbsent(
-      result.contextId,
-      () => result.contextFileNames,
-    );
+  void _addPickedToCollage(List<PhotoPickResult> results) {
+    if (results.isEmpty) return;
+    for (final result in results) {
+      _registerPhoto(result.photo);
+      _pickContexts.putIfAbsent(
+        result.contextId,
+        () => result.contextFileNames,
+      );
+    }
 
     setState(() {
-      final item = _createCollagePhotoState(result.photo);
-      if (_items.isEmpty) {
-        _fitAndCenterFirstItem(item);
-      } else {
-        _applyDefaultAddedPhotoScale(item);
+      final items = <CollagePhotoState>[
+        for (final result in results) _createCollagePhotoState(result.photo),
+      ];
+      _layoutNewPhotoBatch(items);
+      for (var i = 0; i < items.length; i++) {
+        final item = items[i];
+        final result = results[i];
+        _controller.addState(item, initialOffset: item.offset);
+        item.pickContextId = result.contextId;
+        item.pickContextIndex = result.indexInContext;
       }
-      final offset = _items.isEmpty
-          ? item.offset
-          : _cascadeOffsetForIndex(cascadeIndex, item);
-      _controller.addState(item, initialOffset: offset);
-      item.pickContextId = result.contextId;
-      item.pickContextIndex = result.indexInContext;
       _maxZIndex = _controller.maxZIndex;
     });
   }
 
-  void _addPhotoToCollage(
-    Photo photo, {
-    required int cascadeIndex,
-  }) {
-    _registerPhoto(photo);
+  void _addPhotosToCollage(List<Photo> photos) {
+    if (photos.isEmpty) return;
+    for (final photo in photos) {
+      _registerPhoto(photo);
+    }
     setState(() {
-      final item = _createCollagePhotoState(photo);
-      if (_items.isEmpty) {
-        _fitAndCenterFirstItem(item);
-      } else {
-        _applyDefaultAddedPhotoScale(item);
+      final items = <CollagePhotoState>[
+        for (final photo in photos) _createCollagePhotoState(photo),
+      ];
+      _layoutNewPhotoBatch(items);
+      for (final item in items) {
+        _controller.addState(item, initialOffset: item.offset);
       }
-      final offset = _items.isEmpty
-          ? item.offset
-          : _cascadeOffsetForIndex(cascadeIndex, item);
-      _controller.addState(item, initialOffset: offset);
       _maxZIndex = _controller.maxZIndex;
     });
   }
 
   Future<void> _handleImportedPhotos(List<Photo> photos) async {
     if (!mounted) return;
-    for (int i = 0; i < photos.length; i++) {
-      _addPhotoToCollage(photos[i], cascadeIndex: i);
-    }
+    _addPhotosToCollage(photos);
   }
 
   Future<void> _onGenerateCollage() async {
@@ -2036,9 +2044,9 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
           point - (previous ?? point),
           stroke.width,
         );
-        stroke.pointValues.addAll(<double>[point.dx, point.dy, dynamicWidth]);
+        _appendVariableDrawingPoint(stroke, point, dynamicWidth);
       } else {
-        stroke.pointValues.addAll(<double>[point.dx, point.dy]);
+        _appendDrawingPoint(stroke, point);
       }
     });
   }
@@ -2052,6 +2060,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
       if (stroke != null && _strokePointCount(stroke) < 2) {
         _drawingStrokes.removeAt(index);
       } else if (stroke != null) {
+        _smoothFinishedDrawingStroke(stroke);
         _drawingUndoStack.add(_DrawingUndoEntry.addStroke(stroke.id));
       }
       _activeDrawingStrokeId = null;
@@ -2084,6 +2093,128 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     final slowWidth = baseWidth * 1.55;
     final fastWidth = baseWidth * 0.28;
     return slowWidth + (fastWidth - slowWidth) * eased;
+  }
+
+  void _appendDrawingPoint(CollageDrawingStroke stroke, Offset point) {
+    final previous = _lastDrawingPoint(stroke);
+    if (previous == null) {
+      stroke.pointValues.addAll(<double>[point.dx, point.dy]);
+      return;
+    }
+
+    final distance = (point - previous).distance;
+    final steps = math.max(1, (distance / 2.5).ceil());
+    for (var i = 1; i <= steps; i++) {
+      final t = i / steps;
+      final p = Offset.lerp(previous, point, t)!;
+      stroke.pointValues.addAll(<double>[p.dx, p.dy]);
+    }
+  }
+
+  void _appendVariableDrawingPoint(
+    CollageDrawingStroke stroke,
+    Offset point,
+    double width,
+  ) {
+    final previous = _lastDrawingPoint(stroke);
+    final previousWidth = _lastDrawingWidth(stroke);
+    if (previous == null || previousWidth == null) {
+      stroke.pointValues.addAll(<double>[point.dx, point.dy, width]);
+      return;
+    }
+
+    final distance = (point - previous).distance;
+    final steps = math.max(1, (distance / 2.0).ceil());
+    for (var i = 1; i <= steps; i++) {
+      final t = i / steps;
+      final p = Offset.lerp(previous, point, t)!;
+      final w = previousWidth + (width - previousWidth) * t;
+      stroke.pointValues.addAll(<double>[p.dx, p.dy, w]);
+    }
+  }
+
+  double? _lastDrawingWidth(CollageDrawingStroke stroke) {
+    if (!CollageDrawingStroke.usesVariableWidth(stroke.tool) ||
+        stroke.isEraser) {
+      return null;
+    }
+    final values = stroke.pointValues;
+    if (values.length < 3) return null;
+    return values.last;
+  }
+
+  void _smoothFinishedDrawingStroke(CollageDrawingStroke stroke) {
+    if (_strokePointCount(stroke) < 4) return;
+    if (CollageDrawingStroke.usesVariableWidth(stroke.tool) &&
+        !stroke.isEraser) {
+      stroke.pointValues = _smoothVariablePointValues(stroke.pointValues);
+    } else {
+      stroke.pointValues = _smoothPointValues(stroke.pointValues);
+    }
+  }
+
+  List<double> _smoothPointValues(List<double> values) {
+    var points = <Offset>[];
+    for (var i = 0; i + 1 < values.length; i += 2) {
+      points.add(Offset(values[i], values[i + 1]));
+    }
+    points = _smoothOffsets(points);
+    return [
+      for (final point in points) ...[point.dx, point.dy],
+    ];
+  }
+
+  List<double> _smoothVariablePointValues(List<double> values) {
+    var points = <_DrawingBrushPoint>[];
+    for (var i = 0; i + 2 < values.length; i += 3) {
+      points.add(_DrawingBrushPoint(
+        Offset(values[i], values[i + 1]),
+        values[i + 2],
+      ));
+    }
+    for (var pass = 0; pass < 2; pass++) {
+      if (points.length < 3) break;
+      final next = <_DrawingBrushPoint>[];
+      next.add(points.first);
+      for (var i = 0; i < points.length - 1; i++) {
+        final a = points[i];
+        final b = points[i + 1];
+        next.add(_DrawingBrushPoint(
+          a.offset * 0.75 + b.offset * 0.25,
+          a.width * 0.75 + b.width * 0.25,
+        ));
+        next.add(_DrawingBrushPoint(
+          a.offset * 0.25 + b.offset * 0.75,
+          a.width * 0.25 + b.width * 0.75,
+        ));
+      }
+      next.add(points.last);
+      points = next;
+    }
+    return [
+      for (final point in points) ...[
+        point.offset.dx,
+        point.offset.dy,
+        point.width,
+      ],
+    ];
+  }
+
+  List<Offset> _smoothOffsets(List<Offset> points) {
+    for (var pass = 0; pass < 2; pass++) {
+      if (points.length < 3) break;
+      final next = <Offset>[];
+      next.add(points.first);
+      for (var i = 0; i < points.length - 1; i++) {
+        final a = points[i];
+        final b = points[i + 1];
+        next.add(a * 0.75 + b * 0.25);
+        next.add(a * 0.25 + b * 0.75);
+      }
+      next.add(points.last);
+      points = next;
+    }
+    return points;
   }
 
   void _startDrawingSelection(DragStartDetails details) {
@@ -2452,6 +2583,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
       }
       _maxZIndex++;
       _controller.maxZIndex = _maxZIndex;
+      _ignoreNextCanvasTap = true;
       final item = CollageTextItem(
         id: const Uuid().v4(),
         text: '',
@@ -3190,6 +3322,12 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     return Offset(out.x, out.y);
   }
 
+  Offset? _globalToCanvasPoint(Offset globalPoint) {
+    final canvasBox =
+        _collageKey.currentContext?.findRenderObject() as RenderBox?;
+    return canvasBox?.globalToLocal(globalPoint);
+  }
+
   Offset _canvasToScreen(Offset canvas) {
     final topInset = isMobilePlatform && !_isFullscreen
         ? MediaQuery.of(context).padding.top
@@ -3204,24 +3342,23 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     final size = _currentCanvasSize();
     if (size.width <= 0 || size.height <= 0) return;
 
-    final w = item.baseWidth * item.scale;
-    final h = item.baseHeight * item.scale;
+    final visualBounds = _itemVisualLocalBounds(item);
 
-    final minX = padding;
-    final maxX = size.width - w - padding;
-    final minY = padding;
-    final maxY = size.height - h - padding;
+    final minX = padding - visualBounds.left;
+    final maxX = size.width - visualBounds.right - padding;
+    final minY = padding - visualBounds.top;
+    final maxY = size.height - visualBounds.bottom - padding;
 
     double nextX;
     if (maxX < minX) {
-      nextX = (size.width - w) / 2;
+      nextX = size.width / 2 - visualBounds.center.dx;
     } else {
       nextX = item.offset.dx.clamp(minX, maxX);
     }
 
     double nextY;
     if (maxY < minY) {
-      nextY = (size.height - h) / 2;
+      nextY = size.height / 2 - visualBounds.center.dy;
     } else {
       nextY = item.offset.dy.clamp(minY, maxY);
     }
@@ -3229,55 +3366,32 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     item.offset = Offset(nextX, nextY);
   }
 
-  Offset _cascadeOffsetForIndex(int index, CollagePhotoState item) {
-    const cascadeOffset = 50.0;
-    const padding = 20.0;
-    final size = _viewportSize();
-    final screenScale = _collageScale;
-    final w = item.baseWidth * item.scale * screenScale;
-    final h = item.baseHeight * item.scale * screenScale;
-
-    final maxX = math.max(padding, size.width - w - padding);
-    final maxY = math.max(padding, size.height - h - padding);
-    final screenOffset = Offset(
-      padding + (index * cascadeOffset) % (maxX - padding + 1),
-      padding + (index * cascadeOffset) % (maxY - padding + 1),
+  void _layoutNewPhotoBatch(List<CollagePhotoState> items) {
+    final viewportSize = _viewportSize();
+    final topInset = isMobilePlatform && !_isFullscreen
+        ? MediaQuery.of(context).padding.top
+        : 0.0;
+    final visibleViewport = Rect.fromLTRB(
+      0,
+      topInset,
+      viewportSize.width,
+      viewportSize.height,
+    );
+    final canvasScale = TransformMath.getScale(
+      _transformationController.value,
+    );
+    final layout = calculateAddedPhotoLayout(
+      itemSizes: <Size>[
+        for (final item in items) Size(item.baseWidth, item.baseHeight),
+      ],
+      visibleViewport: visibleViewport,
+      canvasScale: canvasScale,
     );
 
-    return _screenToCanvas(screenOffset);
-  }
-
-  double _screenContainScaleForItem(CollagePhotoState item) {
-    final size = _viewportSize();
-    final screenScale = _collageScale == 0 ? 1.0 : _collageScale;
-    final scaleW = size.width / (item.baseWidth * screenScale);
-    final scaleH = size.height / (item.baseHeight * screenScale);
-    return math.min(scaleW, scaleH);
-  }
-
-  void _applyDefaultAddedPhotoScale(CollagePhotoState item) {
-    if (isMobilePlatform) {
-      item.scale = _screenContainScaleForItem(item) / 6.0;
-      return;
+    for (var i = 0; i < items.length && i < layout.length; i++) {
+      items[i].scale = layout[i].scale;
+      items[i].offset = _screenToCanvas(layout[i].screenOffset);
     }
-    item.scale = item.scale * 0.5;
-  }
-
-  void _fitAndCenterFirstItem(CollagePhotoState item) {
-    final size = _viewportSize();
-    final screenScale = _collageScale == 0 ? 1.0 : _collageScale;
-    final containScale = _screenContainScaleForItem(item);
-    final scale = isMobilePlatform ? containScale / 6.0 : containScale;
-
-    final screenW = item.baseWidth * scale * screenScale;
-    final screenH = item.baseHeight * scale * screenScale;
-    final screenOffset = Offset(
-      (size.width - screenW) / 2,
-      (size.height - screenH) / 2,
-    );
-
-    item.scale = scale;
-    item.offset = _screenToCanvas(screenOffset);
   }
 
   Size _getNaturalSizeForPhoto(Photo photo) {
@@ -3553,33 +3667,31 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
 
                         return Listener(
                           behavior: HitTestBehavior.opaque,
-                          onPointerPanZoomStart: (_) {
-                            if (_overviewMode || _drawingMode) return;
-                            _isTrackpadPanZoomActive = true;
-                          },
                           onPointerPanZoomUpdate: (e) {
                             if (_overviewMode || _drawingMode) return;
-                            if (_isItemScaleGestureActive &&
-                                !_isTrackpadPanZoomActive) {
-                              return;
-                            }
-                            _isTrackpadPanZoomActive = true;
-                            if (e.panDelta != Offset.zero) {
-                              final next = _transformationController.value
-                                  .clone()
-                                ..translate(e.panDelta.dx, e.panDelta.dy);
+                            final current = _transformationController.value;
+                            final next = TransformMath.trackpadCanvasPan(
+                              current: current,
+                              panDelta: e.panDelta,
+                              gestureScale: e.scale,
+                              itemGestureActive: _isItemScaleGestureActive,
+                            );
+                            if (!identical(next, current)) {
                               _setTransform(next);
                             }
                           },
                           onPointerPanZoomEnd: (_) {
                             if (_overviewMode || _drawingMode) return;
-                            _isTrackpadPanZoomActive = false;
                             _saveCollageScale(_collageScale);
                           },
                           child: GestureDetector(
                             behavior: HitTestBehavior.translucent,
                             onTap: () {
                               if (_overviewMode) return;
+                              if (_ignoreNextCanvasTap) {
+                                _ignoreNextCanvasTap = false;
+                                return;
+                              }
                               _exitEditingMode();
                             },
                             child: Stack(
@@ -3812,6 +3924,29 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                 ],
               ),
               if (_instaSelectionMode) _buildInstaSelectionOverlay(),
+              if (isMobile && activeText != null)
+                _buildMobileVerticalToolSlider(
+                  top: (_isFullscreen
+                      ? 14
+                      : MediaQuery.of(context).padding.top + 74),
+                  value: activeText.fontSize,
+                  min: 2,
+                  max: 24,
+                  divisions: 44,
+                  onChanged: (value) =>
+                      _updateActiveTextItem((item) => item.fontSize = value),
+                ),
+              if (isMobile && _drawingMode)
+                _buildMobileVerticalToolSlider(
+                  top: (_isFullscreen
+                      ? 14
+                      : MediaQuery.of(context).padding.top + 74),
+                  value: _drawingWidth,
+                  min: 1,
+                  max: 18,
+                  divisions: 34,
+                  onChanged: (value) => setState(() => _drawingWidth = value),
+                ),
               if (activeText != null)
                 Positioned(
                   left: 12,
@@ -3962,7 +4097,8 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                         setState(() => editingPhoto.opacity = v),
                   ),
                 )
-              else if (_draggingIndex == null &&
+              else if (!_drawingMode &&
+                  _draggingIndex == null &&
                   _draggingTextItemId == null &&
                   !_movingDrawingSelection) ...[
                 if (isMobile)
@@ -4210,6 +4346,66 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMobileVerticalToolSlider({
+    required double top,
+    required double value,
+    required double min,
+    required double max,
+    required int divisions,
+    required ValueChanged<double> onChanged,
+  }) {
+    final colors = context.appThemeColors;
+    return Positioned(
+      left: 12,
+      top: top,
+      child: Material(
+        color: Colors.transparent,
+        child: Container(
+          width: 38,
+          height: 152,
+          decoration: BoxDecoration(
+            color: colors.surface.withValues(alpha: 0.76),
+            borderRadius: BorderRadius.circular(999),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.18),
+                blurRadius: 12,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          alignment: Alignment.center,
+          child: RotatedBox(
+            quarterTurns: 3,
+            child: SizedBox(
+              width: 128,
+              child: SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 4,
+                  activeTrackColor: colors.text,
+                  inactiveTrackColor: colors.border,
+                  thumbColor: colors.text,
+                  overlayColor: colors.text.withValues(alpha: 0.12),
+                  thumbShape:
+                      const RoundSliderThumbShape(enabledThumbRadius: 8),
+                  overlayShape:
+                      const RoundSliderOverlayShape(overlayRadius: 16),
+                ),
+                child: Slider(
+                  min: min,
+                  max: max,
+                  divisions: divisions,
+                  value: value.clamp(min, max),
+                  onChanged: onChanged,
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -4469,6 +4665,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                             textAlign: align,
                             style: style,
                             cursorColor: style.color,
+                            cursorWidth: 0.8,
                             decoration: InputDecoration(
                               isDense: true,
                               hintText: 'Text',
@@ -4484,20 +4681,22 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                               border: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(3),
                                 borderSide: BorderSide(
-                                  color: Colors.white.withValues(alpha: 0.35),
+                                  color: Colors.white.withValues(alpha: 0.22),
+                                  width: 0.6,
                                 ),
                               ),
                               enabledBorder: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(3),
                                 borderSide: BorderSide(
-                                  color: Colors.white.withValues(alpha: 0.35),
+                                  color: Colors.white.withValues(alpha: 0.22),
+                                  width: 0.6,
                                 ),
                               ),
                               focusedBorder: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(3),
                                 borderSide: BorderSide(
-                                  color: Colors.white.withValues(alpha: 0.85),
-                                  width: 1,
+                                  color: Colors.white.withValues(alpha: 0.56),
+                                  width: 0.8,
                                 ),
                               ),
                             ),
@@ -4520,8 +4719,8 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                     child: DecoratedBox(
                       decoration: BoxDecoration(
                         border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.45),
-                          width: 1,
+                          color: Colors.white.withValues(alpha: 0.30),
+                          width: 0.6,
                         ),
                         borderRadius: BorderRadius.circular(3),
                       ),
@@ -4570,158 +4769,210 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
   Widget _buildPhotoItem(CollagePhotoState item) {
     final w = item.baseWidth * item.scale;
     final h = item.baseHeight * item.scale;
+    final visualTransform = photoVisualTransform(
+      width: w,
+      height: h,
+      rotation: item.rotation,
+      flipX: item.flipX,
+    );
 
     return Positioned(
       key: ValueKey(item.id),
       left: item.offset.dx,
       top: item.offset.dy,
-      child: Builder(
-        builder: (itemCtx) {
-          return Listener(
-            behavior: HitTestBehavior.translucent,
-            onPointerDown: (e) => _tapDrag.pointerDown(item.id, e.position),
-            onPointerMove: (e) => _tapDrag.pointerMove(item.id, e.position),
-            onPointerUp: (_) {
-              final isTap = _tapDrag.pointerUp(item.id);
-              if (_deleteHover && _draggingIndex != null) {
-                setState(() {
-                  _controller.removeAt(_draggingIndex!);
-                  _draggingIndex = null;
-                  _deleteHover = false;
-                  _isItemScaleGestureActive = false;
-                  item.baseScaleOnGesture = null;
-                  item.baseOffsetOnGesture = null;
-                });
-                return;
-              }
-              if (_isItemScaleGestureActive || _draggingIndex != null) {
-                setState(() {
-                  _isItemScaleGestureActive = false;
-                  _draggingIndex = null;
-                  _deleteHover = false;
-                  item.baseScaleOnGesture = null;
-                  item.baseOffsetOnGesture = null;
-                });
-              }
-              if (isTap) {
-                _bringToFront(item);
-              }
-            },
-            child: GestureDetector(
-              onTap: () {
-                if (_overviewMode) {
-                  final tappedIndex = _items.indexOf(item);
-                  _exitOverviewLayout(bringToFrontIndex: tappedIndex);
-                } else {
+      child: Transform(
+        transform: visualTransform,
+        child: Builder(
+          builder: (_) {
+            return Listener(
+              behavior: HitTestBehavior.translucent,
+              onPointerDown: (e) => _tapDrag.pointerDown(item.id, e.position),
+              onPointerMove: (e) => _tapDrag.pointerMove(item.id, e.position),
+              onPointerUp: (_) {
+                final isTap = _tapDrag.pointerUp(item.id);
+                if (_deleteHover && _draggingIndex != null) {
                   setState(() {
-                    _clearActiveTextItem();
-                    _controller.clearEditing();
-                    _controller.bringToFront(item);
-                    _maxZIndex = _controller.maxZIndex;
-                    _activeItemIndex = _items.indexOf(item);
-                  });
-                }
-              },
-              onLongPress: () {
-                setState(() {
-                  vibrate();
-                  _controller.setEditing(item, true);
-                });
-              },
-              child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onScaleStart: (_) {
-                  setState(() {
-                    _isItemScaleGestureActive = true;
-                    item.baseScaleOnGesture = null;
-                    item.baseOffsetOnGesture = null;
-                  });
-                },
-                onScaleUpdate: (details) {
-                  if (_controlsHover[item.id] == true) return;
-
-                  const double scaleEps = 0.002;
-                  final bool isScaling =
-                      (details.scale - 1.0).abs() > scaleEps ||
-                          details.pointerCount >= 2;
-
-                  setState(() {
-                    if (isScaling) {
-                      item.baseScaleOnGesture ??= item.scale;
-                      item.baseOffsetOnGesture ??= item.offset;
-
-                      _draggingIndex = null;
-                      _deleteHover = false;
-
-                      final box = itemCtx.findRenderObject() as RenderBox?;
-                      final localFocal = box != null
-                          ? box.globalToLocal(details.focalPoint)
-                          : details.localFocalPoint;
-
-                      final baseScale = item.baseScaleOnGesture ?? item.scale;
-                      final nextScale =
-                          math.max(0.001, baseScale * details.scale);
-                      final baseOffset =
-                          item.baseOffsetOnGesture ?? item.offset;
-                      final focalCanvas = baseOffset + localFocal;
-                      final basePoint = (focalCanvas - baseOffset) / baseScale;
-                      final nextOffset = focalCanvas - basePoint * nextScale;
-
-                      item.scale = nextScale;
-                      item.offset = nextOffset;
-                      _clampItemOffset(item);
-                      return;
-                    }
-
-                    if (_draggingIndex == null) {
-                      _draggingIndex = _items.indexOf(item);
-                      _scheduleDeleteRectUpdate();
-                    }
-
-                    if (item.isEditing) {
-                      item.internalOffset += details.focalPointDelta;
-                    } else {
-                      item.offset += details.focalPointDelta;
-                      _clampItemOffset(item);
-                    }
-
-                    final pointer = details.focalPoint;
-                    final wasHover = _deleteHover;
-                    _deleteHover = _deleteRect.contains(pointer);
-                    if (_deleteHover && !wasHover) {
-                      vibrate(5);
-                    }
-                  });
-                },
-                onScaleEnd: (_) {
-                  setState(() {
-                    if (_deleteHover && _draggingIndex != null) {
-                      _controller.removeAt(_draggingIndex!);
-                    }
+                    _controller.removeAt(_draggingIndex!);
                     _draggingIndex = null;
                     _deleteHover = false;
                     _isItemScaleGestureActive = false;
                     item.baseScaleOnGesture = null;
                     item.baseOffsetOnGesture = null;
-                    _clampItemOffset(item);
+                    item.baseCanvasFocalOnGesture = null;
                   });
-                  _tapDrag.clear(item.id);
+                  return;
+                }
+                if (_isItemScaleGestureActive || _draggingIndex != null) {
+                  setState(() {
+                    _isItemScaleGestureActive = false;
+                    _draggingIndex = null;
+                    _deleteHover = false;
+                    item.baseScaleOnGesture = null;
+                    item.baseOffsetOnGesture = null;
+                    item.baseCanvasFocalOnGesture = null;
+                  });
+                }
+                if (isTap) {
+                  _bringToFront(item);
+                }
+              },
+              child: GestureDetector(
+                onTap: () {
+                  if (_overviewMode) {
+                    final tappedIndex = _items.indexOf(item);
+                    _exitOverviewLayout(bringToFrontIndex: tappedIndex);
+                  } else {
+                    setState(() {
+                      _clearActiveTextItem();
+                      _controller.clearEditing();
+                      _controller.bringToFront(item);
+                      _maxZIndex = _controller.maxZIndex;
+                      _activeItemIndex = _items.indexOf(item);
+                    });
+                  }
                 },
-                child: Transform(
-                  transform: () {
-                    final m = Matrix4.identity()
-                      ..translate(w / 2, h / 2)
-                      ..rotateZ(item.rotation)
-                      ..scale(item.flipX ? -1.0 : 1.0, 1.0)
-                      ..translate(-w / 2, -h / 2);
-                    return m;
-                  }(),
+                onLongPress: () {
+                  setState(() {
+                    vibrate();
+                    _controller.setEditing(item, true);
+                  });
+                },
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onScaleStart: (details) {
+                    final cropRect = Offset.zero &
+                        Size(
+                          item.cropRect.width * w,
+                          item.cropRect.height * h,
+                        );
+                    if (item.isEditing &&
+                        !shouldStartPhotoScaleGesture(
+                          isEditing: true,
+                          localPosition: details.localFocalPoint,
+                          cropRect: cropRect,
+                        )) {
+                      _scaleGestureBlockedByCropHandle = true;
+                      _itemDragLastGlobalFocalPoint = null;
+                      item.baseCanvasFocalOnGesture = null;
+                      return;
+                    }
+                    _scaleGestureBlockedByCropHandle = false;
+                    _itemDragLastGlobalFocalPoint = details.focalPoint;
+                    final canvasFocalPoint =
+                        _globalToCanvasPoint(details.focalPoint);
+                    setState(() {
+                      _isItemScaleGestureActive = true;
+                      item.baseScaleOnGesture = item.scale;
+                      item.baseOffsetOnGesture = item.offset;
+                      item.baseCanvasFocalOnGesture = canvasFocalPoint;
+                    });
+                  },
+                  onScaleUpdate: (details) {
+                    if (_controlsHover[item.id] == true) return;
+                    if (_isCropHandleGestureActive ||
+                        _scaleGestureBlockedByCropHandle) {
+                      return;
+                    }
+
+                    const double scaleEps = 0.002;
+                    final bool isScaling =
+                        (details.scale - 1.0).abs() > scaleEps ||
+                            details.pointerCount >= 2;
+                    final previousGlobalFocalPoint =
+                        _itemDragLastGlobalFocalPoint;
+                    final canvasDragDelta = previousGlobalFocalPoint == null
+                        ? Offset.zero
+                        : canvasDragDeltaFromGlobalFocalPoints(
+                            previousGlobalFocalPoint: previousGlobalFocalPoint,
+                            globalFocalPoint: details.focalPoint,
+                            canvasScale: TransformMath.getScale(
+                              _transformationController.value,
+                            ),
+                          );
+                    _itemDragLastGlobalFocalPoint = details.focalPoint;
+
+                    setState(() {
+                      if (isScaling) {
+                        _draggingIndex = null;
+                        _deleteHover = false;
+
+                        final baseScale = item.baseScaleOnGesture ?? item.scale;
+                        final baseOffset =
+                            item.baseOffsetOnGesture ?? item.offset;
+                        final currentCanvasFocalPoint =
+                            _globalToCanvasPoint(details.focalPoint);
+                        final startCanvasFocalPoint =
+                            item.baseCanvasFocalOnGesture ??
+                                currentCanvasFocalPoint;
+                        if (currentCanvasFocalPoint == null ||
+                            startCanvasFocalPoint == null) {
+                          return;
+                        }
+                        item.baseCanvasFocalOnGesture ??= startCanvasFocalPoint;
+                        final transform = TransformMath.photoScaleAroundFocal(
+                          startScale: baseScale,
+                          startOffset: baseOffset,
+                          startCanvasFocalPoint: startCanvasFocalPoint,
+                          currentCanvasFocalPoint: currentCanvasFocalPoint,
+                          gestureScale: details.scale,
+                          minScale: math.min(0.05, baseScale),
+                          maxScale: math.max(12.0, baseScale),
+                        );
+
+                        item.scale = transform.scale;
+                        item.offset = transform.offset;
+                        _clampItemOffset(item);
+                        return;
+                      }
+
+                      if (_draggingIndex == null) {
+                        _draggingIndex = _items.indexOf(item);
+                        _scheduleDeleteRectUpdate();
+                      }
+
+                      if (item.isEditing) {
+                        item.internalOffset += details.focalPointDelta;
+                      } else {
+                        item.offset += canvasDragDelta;
+                        _clampItemOffset(item);
+                      }
+
+                      final pointer = details.focalPoint;
+                      final wasHover = _deleteHover;
+                      _deleteHover = _deleteRect.contains(pointer);
+                      if (_deleteHover && !wasHover) {
+                        vibrate(5);
+                      }
+                    });
+                  },
+                  onScaleEnd: (_) {
+                    _itemDragLastGlobalFocalPoint = null;
+                    if (_isCropHandleGestureActive ||
+                        _scaleGestureBlockedByCropHandle) {
+                      _isItemScaleGestureActive = false;
+                      _scaleGestureBlockedByCropHandle = false;
+                      return;
+                    }
+                    setState(() {
+                      if (_deleteHover && _draggingIndex != null) {
+                        _controller.removeAt(_draggingIndex!);
+                      }
+                      _draggingIndex = null;
+                      _deleteHover = false;
+                      _isItemScaleGestureActive = false;
+                      item.baseScaleOnGesture = null;
+                      item.baseOffsetOnGesture = null;
+                      item.baseCanvasFocalOnGesture = null;
+                      _clampItemOffset(item);
+                    });
+                    _tapDrag.clear(item.id);
+                  },
                   child: _buildEditableContent(item, w, h),
                 ),
               ),
-            ),
-          );
-        },
+            );
+          },
+        ),
       ),
     );
   }
@@ -4930,6 +5181,18 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
               item.cropRect = newRect;
               _normalizeEditingCropState(item);
             }),
+            onDragStart: () {
+              _isCropHandleGestureActive = true;
+              _isItemScaleGestureActive = false;
+              _draggingIndex = null;
+              _deleteHover = false;
+            },
+            onDragEnd: () {
+              _isCropHandleGestureActive = false;
+            },
+            onDragCancel: () {
+              _isCropHandleGestureActive = false;
+            },
           ),
         ],
       ],
@@ -4979,23 +5242,21 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
               Positioned(
                 left: offset.dx,
                 top: offset.dy,
-                child: GestureDetector(
-                  onTap: () {
-                    final indexInItems = _items.indexOf(item);
-                    setState(() {
-                      _activeItemIndex = indexInItems;
-                    });
-                    _exitOverviewLayout(bringToFrontIndex: indexInItems);
-                  },
-                  child: Transform(
-                    transform: () {
-                      final m = Matrix4.identity()
-                        ..translate(w / 2, h / 2)
-                        ..rotateZ(item.rotation)
-                        ..scale(item.flipX ? -1.0 : 1.0, 1.0)
-                        ..translate(-w / 2, -h / 2);
-                      return m;
-                    }(),
+                child: Transform(
+                  transform: photoVisualTransform(
+                    width: w,
+                    height: h,
+                    rotation: item.rotation,
+                    flipX: item.flipX,
+                  ),
+                  child: GestureDetector(
+                    onTap: () {
+                      final indexInItems = _items.indexOf(item);
+                      setState(() {
+                        _activeItemIndex = indexInItems;
+                      });
+                      _exitOverviewLayout(bringToFrontIndex: indexInItems);
+                    },
                     child: _buildEditableContent(item, w, h),
                   ),
                 ),
@@ -5366,15 +5627,25 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
   }
 
   Rect _getItemScreenRect(CollagePhotoState item) {
-    final w = item.baseWidth * item.scale;
-    final h = item.baseHeight * item.scale;
-    final topLeft = MatrixUtils.transformPoint(
-        _transformationController.value, item.offset);
-    final bottomRight = MatrixUtils.transformPoint(
+    final canvasBounds = _itemVisualLocalBounds(item).shift(item.offset);
+    final screenBounds = MatrixUtils.transformRect(
       _transformationController.value,
-      item.offset + Offset(w, h),
+      canvasBounds,
     );
-    return Rect.fromPoints(topLeft, bottomRight);
+    final topInset = isMobilePlatform && !_isFullscreen
+        ? MediaQuery.of(context).padding.top
+        : 0.0;
+    return screenBounds.shift(Offset(0, topInset));
+  }
+
+  Rect _itemVisualLocalBounds(CollagePhotoState item) {
+    return photoVisualBounds(
+      width: item.baseWidth * item.scale,
+      height: item.baseHeight * item.scale,
+      cropRect: item.cropRect,
+      rotation: item.rotation,
+      flipX: item.flipX,
+    );
   }
 
   List<Widget> _buildViewZoneHandles() {
@@ -5788,6 +6059,13 @@ class _ViewZone {
     required this.translation,
     required this.scale,
   });
+}
+
+class _DrawingBrushPoint {
+  final Offset offset;
+  final double width;
+
+  const _DrawingBrushPoint(this.offset, this.width);
 }
 
 enum _DrawingUndoType {

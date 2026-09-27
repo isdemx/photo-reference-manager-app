@@ -18,22 +18,23 @@ class ActionIcon extends StatelessWidget {
   Widget build(BuildContext context) {
     final appColors = context.appThemeColors;
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final touchSized = MediaQuery.sizeOf(context).shortestSide < 600;
     return Tooltip(
       message: tooltip,
       waitDuration: const Duration(milliseconds: 400),
       child: InkResponse(
         onTap: onPressed,
-        radius: 18,
+        radius: touchSized ? 24 : 18,
         child: Container(
-          width: 24,
-          height: 24,
+          width: touchSized ? 32 : 24,
+          height: touchSized ? 32 : 24,
           decoration: BoxDecoration(
             color: appColors.surfaceAlt.withValues(alpha: isDark ? 0.78 : 0.9),
             borderRadius: BorderRadius.circular(6),
             border: Border.all(color: appColors.border),
           ),
           alignment: Alignment.center,
-          child: Icon(icon, size: 14, color: appColors.text),
+          child: Icon(icon, size: touchSized ? 18 : 14, color: appColors.text),
         ),
       ),
     );

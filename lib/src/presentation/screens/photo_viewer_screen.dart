@@ -336,6 +336,32 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     });
   }
 
+  Future<bool> _deletePhotoFromEditor(Photo photo) async {
+    final photoIndex = widget.photos.indexWhere((item) => item.id == photo.id);
+    if (photoIndex < 0) return false;
+
+    var shouldCloseViewer = false;
+    setState(() {
+      widget.photos.removeAt(photoIndex);
+
+      if (widget.photos.isEmpty) {
+        _currentIndex = 0;
+        shouldCloseViewer = true;
+        return;
+      }
+
+      if (photoIndex < _currentIndex) {
+        _currentIndex--;
+      } else if (_currentIndex >= widget.photos.length) {
+        _currentIndex = widget.photos.length - 1;
+      }
+
+      _pageController.jumpToPage(_currentIndex);
+      _isFlipped = false;
+    });
+    return shouldCloseViewer;
+  }
+
   // ------------------------------------------------------------------
   // ---------------------- Разные действия ----------------------------
   // ------------------------------------------------------------------
@@ -600,10 +626,14 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
             },
             onAddNewPhoto: (newPhoto) {
               if (!mounted) return;
+              final sourceIndex =
+                  widget.photos.indexWhere((item) => item.id == photo.id);
+              if (sourceIndex < 0) return;
               setState(() {
-                widget.photos.insert(_currentIndex + 1, newPhoto);
+                widget.photos.insert(sourceIndex + 1, newPhoto);
               });
             },
+            onDelete: () => _deletePhotoFromEditor(photo),
             hasPrevious: editorIndex > 0,
             hasNext: editorIndex >= 0 && editorIndex < widget.photos.length - 1,
             onOpenPrevious: editorIndex > 0
@@ -654,9 +684,10 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
       context.read<PhotoBloc>().add(UpdatePhoto(updatedPhoto));
     }
 
-    if (mounted) {
+    final photoIndex = widget.photos.indexWhere((item) => item.id == photo.id);
+    if (mounted && photoIndex >= 0) {
       setState(() {
-        widget.photos[_currentIndex] = updatedPhoto;
+        widget.photos[photoIndex] = updatedPhoto;
       });
     }
   }
@@ -695,9 +726,11 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
       context.read<PhotoBloc>().add(AddPhoto(newPhoto));
     }
 
-    if (mounted) {
+    final sourceIndex =
+        widget.photos.indexWhere((item) => item.id == source.id);
+    if (mounted && sourceIndex >= 0) {
       setState(() {
-        widget.photos.insert(_currentIndex + 1, newPhoto);
+        widget.photos.insert(sourceIndex + 1, newPhoto);
       });
     }
   }
