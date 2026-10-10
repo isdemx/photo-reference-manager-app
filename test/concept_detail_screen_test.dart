@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart' show kLongPressTimeout;
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -536,6 +538,413 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('concept-reference-action-reference')),
         findsOneWidget);
+  });
+
+  testWidgets('Move and Reframe modes are mutually exclusive and toggle off',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    await repository.saveConcept(concept);
+    await tester.pumpWidget(_app(repository, const [], concept));
+    await tester.pumpAndSettle();
+
+    final move = find.byKey(const Key('concept-move-mode'));
+    final reframe = find.byKey(const Key('concept-reframe-mode'));
+    await tester.tap(move);
+    await tester.pump();
+    expect(tester.widget<IconButton>(move).isSelected, isTrue);
+    expect(tester.widget<IconButton>(reframe).isSelected, isFalse);
+
+    await tester.tap(reframe);
+    await tester.pump();
+    expect(tester.widget<IconButton>(move).isSelected, isFalse);
+    expect(tester.widget<IconButton>(reframe).isSelected, isTrue);
+
+    await tester.tap(reframe);
+    await tester.pump();
+    expect(tester.widget<IconButton>(reframe).isSelected, isFalse);
+  });
+
+  testWidgets('Move fallback persists only reference tab metadata',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('move', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.saveTab(ConceptTab(
+      id: 'target',
+      conceptId: concept.id,
+      name: 'Target',
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'move-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+    ));
+
+    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('concept-move-mode')));
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('move-reference-move-reference')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const Key('move-reference-move-reference-to-target')),
+    );
+    await tester.pumpAndSettle();
+
+    final moved = (await repository.getReferences(concept.id)).single;
+    expect(moved.tabId, 'target');
+    expect(moved.photoId, photo.id);
+  });
+
+  testWidgets('Move drag auto-scrolls the sticky tab strip at its edge',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('edge-drag', path: '/dev/null');
+    await repository.saveConcept(concept);
+    for (var index = 0; index < 12; index++) {
+      await repository.saveTab(ConceptTab(
+        id: 'long-tab-$index',
+        conceptId: concept.id,
+        name: 'Long tab $index',
+        order: index,
+      ));
+    }
+    await repository.addReference(ConceptReference(
+      id: 'edge-drag-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+    ));
+    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('concept-move-mode')));
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+
+    final source =
+        find.byKey(const Key('open-concept-reference-edge-drag-reference'));
+    final gesture = await tester.startGesture(tester.getCenter(source));
+    await tester.pump(kLongPressTimeout + const Duration(milliseconds: 50));
+    final strip = find.byKey(const Key('concept-sticky-tabs'));
+    final stripBox = tester.getRect(strip);
+    await gesture.moveTo(Offset(stripBox.right - 3, stripBox.center.dy));
+    await tester.pump();
+    await gesture.moveTo(Offset(stripBox.right - 3, stripBox.center.dy));
+    await tester.pump();
+    final tabList = find.descendant(
+      of: strip,
+      matching: find.byType(ListView),
+    );
+    final position = Scrollable.of(tester.element(tabList)).position;
+    expect(position.pixels, greaterThan(0));
+    await gesture.up();
+  });
+
+  testWidgets('Move fallback searches and selects an off-screen named tab',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('search-move', path: '/dev/null');
+    await repository.saveConcept(concept);
+    for (var index = 0; index < 15; index++) {
+      await repository.saveTab(ConceptTab(
+        id: 'search-tab-$index',
+        conceptId: concept.id,
+        name: index == 14 ? 'Wardrobe details' : 'Reference tab $index',
+        order: index,
+      ));
+    }
+    await repository.addReference(ConceptReference(
+      id: 'search-move-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+    ));
+    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('concept-move-mode')));
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const Key('move-reference-search-move-reference')),
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('move-to-tab-search')),
+      'wardrobe',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Wardrobe details'), findsOneWidget);
+    await tester.tap(find.byKey(
+      const Key('move-reference-search-move-reference-to-search-tab-14'),
+    ));
+    await tester.pumpAndSettle();
+    expect((await repository.getReferences(concept.id)).single.tabId,
+        'search-tab-14');
+  });
+
+  testWidgets('Reframe stores a normalized frame without changing the source',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(500, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('reframe', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'reframe-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+    ));
+    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('concept-reframe-mode')));
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    await tester.longPress(
+      find.byKey(const Key('open-concept-reference-reframe-reference')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('concept-reframe-viewport')), findsOneWidget);
+    // The explicit zoom control is the desktop/keyboard alternative to the
+    // same pinch gesture; both write the same normalized frame.
+    await tester.tap(find.byKey(const Key('concept-reframe-zoom-in')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('concept-reframe-done')));
+    await tester.pumpAndSettle();
+
+    final reference = (await repository.getReferences(concept.id)).single;
+    expect(reference.frame.scale, greaterThan(1));
+    expect(reference.photoId, photo.id);
+  });
+
+  testWidgets('neutral long press selects instead of opening the viewer',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('select', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'select-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+    ));
+    var viewerOpened = false;
+    await tester.pumpWidget(_app(
+      repository,
+      [photo],
+      concept,
+      viewerBuilder: (_, __) {
+        viewerOpened = true;
+        return const SizedBox();
+      },
+    ));
+    await tester.pumpAndSettle();
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    final card =
+        find.byKey(const Key('open-concept-reference-select-reference'));
+    await tester.longPress(card);
+    await tester.pump();
+    await tester.tap(card);
+    await tester.pump();
+    expect(viewerOpened, isFalse);
+  });
+
+  testWidgets('renders a saved frame again after reopening Concept detail',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('framed', path: '/dev/null');
+    final frame = NormalizedFrame.validated(
+      cropLeft: .1,
+      cropTop: .1,
+      cropRight: .9,
+      cropBottom: .9,
+      scale: 1.7,
+      offsetX: .2,
+      offsetY: -.1,
+    );
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'framed-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+      frame: frame,
+    ));
+    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpAndSettle();
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    final firstTransform = tester.widget<Transform>(find.descendant(
+      of: find.byKey(const Key('concept-reference-frame-framed-reference')),
+      matching: find.byKey(const Key('concept-reference-frame-transform')),
+    ));
+    expect(firstTransform.transform.storage[0], greaterThan(1.7));
+
+    // A fresh screen must render the durable reference frame, not a transient
+    // visual state from the previous screen.
+    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpAndSettle();
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    final reopenedTransform = tester.widget<Transform>(find.descendant(
+      of: find.byKey(const Key('concept-reference-frame-framed-reference')),
+      matching: find.byKey(const Key('concept-reference-frame-transform')),
+    ));
+    expect(reopenedTransform.transform.storage[0],
+        firstTransform.transform.storage[0]);
+  });
+
+  testWidgets('Reframe Reset saves identity rather than the opening frame',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(500, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('reset', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'reset-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+      frame: NormalizedFrame.validated(
+        cropLeft: .1,
+        cropTop: .1,
+        cropRight: .9,
+        cropBottom: .9,
+        scale: 2,
+        offsetX: .3,
+        offsetY: -.3,
+      ),
+    ));
+    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('concept-reframe-mode')));
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    await tester.longPress(
+      find.byKey(const Key('open-concept-reference-reset-reference')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('concept-reframe-reset')));
+    await tester.tap(find.byKey(const Key('concept-reframe-done')));
+    await tester.pumpAndSettle();
+    final saved = (await repository.getReferences(concept.id)).single.frame;
+    expect(saved.scale, 1);
+    expect(saved.offsetX, 0);
+    expect(saved.offsetY, 0);
+    expect(saved.cropLeft, 0);
+    expect(saved.cropRight, 1);
+  });
+
+  testWidgets('Move to To-do keeps named assignment and is idempotent',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('todo-move', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.saveTab(ConceptTab(
+      id: 'poses',
+      conceptId: concept.id,
+      name: 'Poses',
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'todo-move-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      tabId: 'poses',
+      order: 0,
+    ));
+    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('concept-move-mode')));
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    await tester
+        .tap(find.byKey(const Key('move-reference-todo-move-reference')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const Key('move-reference-todo-move-reference-to-todo')),
+    );
+    await tester.pumpAndSettle();
+    // Repeat through the repository-facing screen action. The invariant is
+    // one Todo relation, while the reference stays in its named tab.
+    final reference = (await repository.getReferences(concept.id)).single;
+    expect(reference.tabId, 'poses');
+    expect((await repository.getTodos(concept.id)).single.referenceId,
+        reference.id);
+    await repository.addTodo(ConceptTodo(
+      id: 'retry',
+      conceptId: concept.id,
+      referenceId: reference.id,
+      order: 1,
+    ));
+    expect(await repository.getTodos(concept.id), hasLength(1));
+  });
+
+  testWidgets('Reframe keyboard zoom is a desktop alternative to pinch',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(500, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('keyboard-reframe', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'keyboard-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+    ));
+    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('concept-reframe-mode')));
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    await tester.longPress(
+      find.byKey(const Key('open-concept-reference-keyboard-reference')),
+    );
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.equal);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect((await repository.getReferences(concept.id)).single.frame.scale,
+        greaterThan(1));
+
+    // Reopen after an actual edit: the saved frame remains a card transform,
+    // rather than only being present in repository data.
+    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpAndSettle();
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    final transform = tester.widget<Transform>(find.descendant(
+      of: find.byKey(const Key('concept-reference-frame-keyboard-reference')),
+      matching: find.byKey(const Key('concept-reference-frame-transform')),
+    ));
+    expect(transform.transform.storage[0], greaterThan(1));
   });
 }
 

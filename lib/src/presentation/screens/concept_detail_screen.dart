@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart' show PointerScrollEvent;
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:intl/intl.dart';
@@ -54,6 +56,10 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
   ConceptRepository? _repository;
   String _activeTabKey = ConceptTabKey.all;
   bool _showCompletedTodos = false;
+  _ConceptInteractionMode _interactionMode = _ConceptInteractionMode.select;
+  final Set<String> _selectedReferenceIds = <String>{};
+  final ScrollController _tabScrollController = ScrollController();
+  final GlobalKey _tabStripKey = GlobalKey(debugLabel: 'concept-sticky-tabs');
 
   @override
   void initState() {
@@ -219,6 +225,95 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
     });
   }
 
+  void _setInteractionMode(_ConceptInteractionMode mode) {
+    setState(() {
+      // A second tap on the active mode turns it off. Select is the neutral
+      // state and deliberately remains the same long-press behaviour as a
+      // Group's gallery.
+      _interactionMode =
+          _interactionMode == mode ? _ConceptInteractionMode.select : mode;
+      if (_interactionMode != _ConceptInteractionMode.select) {
+        _selectedReferenceIds.clear();
+      }
+    });
+  }
+
+  void _toggleSelection(ConceptReference reference) {
+    setState(() {
+      if (!_selectedReferenceIds.add(reference.id)) {
+        _selectedReferenceIds.remove(reference.id);
+      }
+    });
+  }
+
+  /// LongPressDraggable reports global pointer coordinates. When the pointer
+  /// reaches either edge of the pinned horizontal strip, advance it in small,
+  /// clamped steps so off-screen tabs become droppable without auto-scrolling
+  /// the reference grid itself.
+  void _autoScrollTabsForDrag(Offset globalPosition) {
+    final context = _tabStripKey.currentContext;
+    if (context == null || !_tabScrollController.hasClients) return;
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    final local = box.globalToLocal(globalPosition);
+    const edge = 52.0;
+    const step = 18.0;
+    double? delta;
+    if (local.dx <= edge) {
+      delta = -step;
+    } else if (local.dx >= box.size.width - edge) {
+      delta = step;
+    }
+    if (delta == null) return;
+    final position = _tabScrollController.position;
+    final target = (position.pixels + delta)
+        .clamp(position.minScrollExtent, position.maxScrollExtent)
+        .toDouble();
+    if (target != position.pixels) _tabScrollController.jumpTo(target);
+  }
+
+  @override
+  void dispose() {
+    _tabScrollController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _moveReferenceToTarget(
+    ConceptReference reference,
+    _MoveTarget target,
+  ) async {
+    if (target.isTodo) {
+      await _addReferenceToTodo(reference);
+    } else {
+      await _assignReferenceToTab(reference, target.tabId);
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(target.isTodo
+            ? 'Added to To-do'
+            : target.tabId == null
+                ? 'Removed from tab'
+                : 'Moved to tab'),
+      ),
+    );
+  }
+
+  Future<void> _openReframe(ConceptReference reference, Photo photo) async {
+    final frame = await showDialog<NormalizedFrame>(
+      context: context,
+      builder: (_) =>
+          _ReframeDialog(photo: photo, initialFrame: reference.frame),
+    );
+    if (frame == null) return;
+    await _repository!.updateReference(reference.copyWith(frame: frame));
+    if (!mounted) return;
+    final reloaded = _load(_repository!);
+    setState(() {
+      _detail = reloaded;
+    });
+  }
+
   void _openViewer(List<Photo> photos, int index) {
     if (photos.isEmpty) return;
     // Keep viewer behavior identical to groups. Concept-specific camera entry
@@ -320,6 +415,15 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
                 onToggleTodo: _toggleTodo,
                 onAssignReferenceToTab: _assignReferenceToTab,
                 onAddReferenceToTodo: _addReferenceToTodo,
+                interactionMode: _interactionMode,
+                selectedReferenceIds: _selectedReferenceIds,
+                onSetInteractionMode: _setInteractionMode,
+                onToggleSelection: _toggleSelection,
+                onMoveReferenceToTarget: _moveReferenceToTarget,
+                onOpenReframe: _openReframe,
+                tabScrollController: _tabScrollController,
+                tabStripKey: _tabStripKey,
+                onMoveDragUpdate: _autoScrollTabsForDrag,
                 onToggleCompleted: () => setState(
                   () => _showCompletedTodos = !_showCompletedTodos,
                 ),
@@ -360,6 +464,15 @@ class _ConceptScrollView extends StatelessWidget {
     required this.onToggleTodo,
     required this.onAssignReferenceToTab,
     required this.onAddReferenceToTodo,
+    required this.interactionMode,
+    required this.selectedReferenceIds,
+    required this.onSetInteractionMode,
+    required this.onToggleSelection,
+    required this.onMoveReferenceToTarget,
+    required this.onOpenReframe,
+    required this.tabScrollController,
+    required this.tabStripKey,
+    required this.onMoveDragUpdate,
     required this.onToggleCompleted,
     required this.referenceImageBuilder,
   });
@@ -380,6 +493,17 @@ class _ConceptScrollView extends StatelessWidget {
   final Future<void> Function(ConceptReference reference, String? tabId)
       onAssignReferenceToTab;
   final Future<void> Function(ConceptReference reference) onAddReferenceToTodo;
+  final _ConceptInteractionMode interactionMode;
+  final Set<String> selectedReferenceIds;
+  final ValueChanged<_ConceptInteractionMode> onSetInteractionMode;
+  final ValueChanged<ConceptReference> onToggleSelection;
+  final Future<void> Function(ConceptReference reference, _MoveTarget target)
+      onMoveReferenceToTarget;
+  final Future<void> Function(ConceptReference reference, Photo photo)
+      onOpenReframe;
+  final ScrollController tabScrollController;
+  final GlobalKey tabStripKey;
+  final ValueChanged<Offset> onMoveDragUpdate;
   final VoidCallback onToggleCompleted;
   final Widget Function(Photo photo, Widget unavailable)? referenceImageBuilder;
 
@@ -415,6 +539,22 @@ class _ConceptScrollView extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
           ),
           actions: [
+            _HeaderModeButton(
+              buttonKey: const Key('concept-move-mode'),
+              label: 'Move',
+              icon: Icons.drive_file_move_outline,
+              selected: interactionMode == _ConceptInteractionMode.move,
+              onPressed: () =>
+                  onSetInteractionMode(_ConceptInteractionMode.move),
+            ),
+            _HeaderModeButton(
+              buttonKey: const Key('concept-reframe-mode'),
+              label: 'Reframe',
+              icon: Icons.crop,
+              selected: interactionMode == _ConceptInteractionMode.reframe,
+              onPressed: () =>
+                  onSetInteractionMode(_ConceptInteractionMode.reframe),
+            ),
             TextButton(
               key: const Key('edit-concept'),
               onPressed: onEdit,
@@ -440,6 +580,9 @@ class _ConceptScrollView extends StatelessWidget {
             onSelectTab: onSelectTab,
             onCreateTab: onCreateTab,
             onDeleteTab: onDeleteTab,
+            onMoveReferenceToTarget: onMoveReferenceToTarget,
+            scrollController: tabScrollController,
+            stripKey: tabStripKey,
           ),
         ),
         if (activeTabKey == ConceptTabKey.todo)
@@ -501,6 +644,20 @@ class _ConceptScrollView extends StatelessWidget {
                   onAddToTodo: todo == null
                       ? () => onAddReferenceToTodo(entry.reference)
                       : null,
+                  interactionMode: interactionMode,
+                  isSelected: selectedReferenceIds.contains(entry.reference.id),
+                  selectionActive: selectedReferenceIds.isNotEmpty,
+                  onSelect: () => onToggleSelection(entry.reference),
+                  onMoveFallback: () => _showMoveToTabSheet(
+                    context,
+                    reference: entry.reference,
+                    tabs: detail.tabs,
+                    onMove: onMoveReferenceToTarget,
+                  ),
+                  onReframe: photo == null
+                      ? null
+                      : () => onOpenReframe(entry.reference, photo),
+                  onMoveDragUpdate: onMoveDragUpdate,
                   imageBuilder: referenceImageBuilder,
                 );
               },
@@ -622,6 +779,9 @@ class _TabsHeaderDelegate extends SliverPersistentHeaderDelegate {
     required this.onSelectTab,
     required this.onCreateTab,
     required this.onDeleteTab,
+    required this.onMoveReferenceToTarget,
+    required this.scrollController,
+    required this.stripKey,
   });
 
   final List<ConceptTab> tabs;
@@ -630,6 +790,10 @@ class _TabsHeaderDelegate extends SliverPersistentHeaderDelegate {
   final ValueChanged<String> onSelectTab;
   final Future<void> Function() onCreateTab;
   final Future<void> Function(ConceptTab tab) onDeleteTab;
+  final Future<void> Function(ConceptReference reference, _MoveTarget target)
+      onMoveReferenceToTarget;
+  final ScrollController scrollController;
+  final GlobalKey stripKey;
 
   @override
   double get minExtent => 52;
@@ -650,39 +814,56 @@ class _TabsHeaderDelegate extends SliverPersistentHeaderDelegate {
         decoration: BoxDecoration(
           border: Border(bottom: BorderSide(color: colors.border)),
         ),
-        child: ListView(
+        child: KeyedSubtree(
           key: const Key('concept-sticky-tabs'),
-          padding: EdgeInsets.symmetric(horizontal: sidePadding, vertical: 8),
-          scrollDirection: Axis.horizontal,
-          children: [
-            _ConceptTabChip(
-              label: 'All',
-              selected: activeTabKey == ConceptTabKey.all,
-              onTap: () => onSelectTab(ConceptTabKey.all),
-            ),
-            const SizedBox(width: 8),
-            _ConceptTabChip(
-              label: 'To-do',
-              selected: activeTabKey == ConceptTabKey.todo,
-              onTap: () => onSelectTab(ConceptTabKey.todo),
-            ),
-            for (final tab in tabs) ...[
+          child: ListView(
+            key: stripKey,
+            controller: scrollController,
+            padding: EdgeInsets.symmetric(horizontal: sidePadding, vertical: 8),
+            scrollDirection: Axis.horizontal,
+            children: [
+              _ConceptTabDropTarget(
+                target: const _MoveTarget.removeFromTab(),
+                acceptsMove: false,
+                onMoveReferenceToTarget: onMoveReferenceToTarget,
+                child: _ConceptTabChip(
+                  label: 'All',
+                  selected: activeTabKey == ConceptTabKey.all,
+                  onTap: () => onSelectTab(ConceptTabKey.all),
+                ),
+              ),
               const SizedBox(width: 8),
-              _ConceptTabChip(
-                label: tab.name,
-                selected: activeTabKey == ConceptTabKey.named(tab.id),
-                onTap: () => onSelectTab(ConceptTabKey.named(tab.id)),
-                onLongPress: () => onDeleteTab(tab),
+              _ConceptTabDropTarget(
+                target: const _MoveTarget.todo(),
+                onMoveReferenceToTarget: onMoveReferenceToTarget,
+                child: _ConceptTabChip(
+                  label: 'To-do',
+                  selected: activeTabKey == ConceptTabKey.todo,
+                  onTap: () => onSelectTab(ConceptTabKey.todo),
+                ),
+              ),
+              for (final tab in tabs) ...[
+                const SizedBox(width: 8),
+                _ConceptTabDropTarget(
+                  target: _MoveTarget.tab(tab.id),
+                  onMoveReferenceToTarget: onMoveReferenceToTarget,
+                  child: _ConceptTabChip(
+                    label: tab.name,
+                    selected: activeTabKey == ConceptTabKey.named(tab.id),
+                    onTap: () => onSelectTab(ConceptTabKey.named(tab.id)),
+                    onLongPress: () => onDeleteTab(tab),
+                  ),
+                ),
+              ],
+              const SizedBox(width: 6),
+              IconButton(
+                key: const Key('concept-add-tab'),
+                tooltip: 'New tab',
+                onPressed: onCreateTab,
+                icon: const Icon(Icons.add),
               ),
             ],
-            const SizedBox(width: 6),
-            IconButton(
-              key: const Key('concept-add-tab'),
-              tooltip: 'New tab',
-              onPressed: onCreateTab,
-              icon: const Icon(Icons.add),
-            ),
-          ],
+          ),
         ),
       ),
     );
@@ -692,7 +873,42 @@ class _TabsHeaderDelegate extends SliverPersistentHeaderDelegate {
   bool shouldRebuild(_TabsHeaderDelegate oldDelegate) =>
       oldDelegate.tabs != tabs ||
       oldDelegate.sidePadding != sidePadding ||
-      oldDelegate.activeTabKey != activeTabKey;
+      oldDelegate.activeTabKey != activeTabKey ||
+      oldDelegate.scrollController != scrollController ||
+      oldDelegate.stripKey != stripKey;
+}
+
+/// Drop targets are deliberately also available through the Move to tab…
+/// fallback from a card. This keeps a long Concept usable when a target tab
+/// is outside the horizontally visible strip (or with a keyboard/screen
+/// reader) without stealing the gallery's scroll gesture.
+class _ConceptTabDropTarget extends StatelessWidget {
+  const _ConceptTabDropTarget({
+    required this.child,
+    required this.target,
+    required this.onMoveReferenceToTarget,
+    this.acceptsMove = true,
+  });
+
+  final Widget child;
+  final _MoveTarget target;
+  final bool acceptsMove;
+  final Future<void> Function(ConceptReference reference, _MoveTarget target)
+      onMoveReferenceToTarget;
+
+  @override
+  Widget build(BuildContext context) => DragTarget<ConceptReference>(
+        onWillAcceptWithDetails: (details) => acceptsMove,
+        onAcceptWithDetails: (details) => onMoveReferenceToTarget(
+          details.data,
+          target,
+        ),
+        builder: (context, candidates, _) => AnimatedScale(
+          scale: candidates.isEmpty ? 1 : 1.06,
+          duration: const Duration(milliseconds: 120),
+          child: child,
+        ),
+      );
 }
 
 class _ConceptTabChip extends StatelessWidget {
@@ -760,6 +976,13 @@ class _ReferenceCard extends StatelessWidget {
     required this.onAssignToTab,
     required this.onAddToTodo,
     required this.imageBuilder,
+    required this.interactionMode,
+    required this.isSelected,
+    required this.selectionActive,
+    required this.onSelect,
+    required this.onMoveFallback,
+    required this.onReframe,
+    required this.onMoveDragUpdate,
   });
 
   final _ConceptReferenceEntry entry;
@@ -773,6 +996,13 @@ class _ReferenceCard extends StatelessWidget {
   final Future<void> Function(String? tabId) onAssignToTab;
   final Future<void> Function()? onAddToTodo;
   final Widget Function(Photo photo, Widget unavailable)? imageBuilder;
+  final _ConceptInteractionMode interactionMode;
+  final bool isSelected;
+  final bool selectionActive;
+  final VoidCallback onSelect;
+  final VoidCallback onMoveFallback;
+  final VoidCallback? onReframe;
+  final ValueChanged<Offset> onMoveDragUpdate;
 
   @override
   Widget build(BuildContext context) {
@@ -783,7 +1013,11 @@ class _ReferenceCard extends StatelessWidget {
       onRemove: onRemove,
       onReplace: onReplace,
     );
-    return Semantics(
+    final effectiveTap =
+        interactionMode == _ConceptInteractionMode.select && selectionActive
+            ? onSelect
+            : onTap;
+    final card = Semantics(
       button: entry.isAvailable,
       label: entry.isAvailable ? 'Open reference' : 'Unavailable reference',
       child: Material(
@@ -795,19 +1029,52 @@ class _ReferenceCard extends StatelessWidget {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              InkWell(
+              GestureDetector(
                 key: Key('open-concept-reference-${entry.reference.id}'),
-                onTap: onTap,
+                behavior: HitTestBehavior.opaque,
+                onTap: effectiveTap,
+                onLongPress: interactionMode == _ConceptInteractionMode.select
+                    ? onSelect
+                    : interactionMode == _ConceptInteractionMode.reframe
+                        ? onReframe
+                        : null,
                 child: !entry.isAvailable
                     ? unavailable
                     : imageBuilder?.call(photo!, unavailable) ??
-                        Image.file(
-                          File(_pathFor(photo!)),
-                          fit: BoxFit.cover,
-                          cacheWidth: 480,
-                          errorBuilder: (_, __, ___) => unavailable,
+                        _FramedReferenceImage(
+                          key: Key(
+                              'concept-reference-frame-${entry.reference.id}'),
+                          photo: photo!,
+                          frame: entry.reference.frame,
+                          unavailable: unavailable,
                         ),
               ),
+              if (isSelected)
+                const IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      border: Border.fromBorderSide(
+                        BorderSide(color: Color(0xFF45A8EE), width: 3),
+                      ),
+                    ),
+                  ),
+                ),
+              if (interactionMode == _ConceptInteractionMode.move &&
+                  entry.isAvailable)
+                Positioned(
+                  right: 6,
+                  bottom: 6,
+                  child: IconButton(
+                    key: Key('move-reference-${entry.reference.id}'),
+                    tooltip: 'Move to tab…',
+                    onPressed: onMoveFallback,
+                    style: IconButton.styleFrom(
+                      backgroundColor: Colors.black.withValues(alpha: 0.48),
+                      foregroundColor: Colors.white,
+                    ),
+                    icon: const Icon(Icons.drive_file_move_outline),
+                  ),
+                ),
               if (todo?.isDone ?? false)
                 const IgnorePointer(
                   child: ColoredBox(color: Color(0x77000000)),
@@ -867,6 +1134,23 @@ class _ReferenceCard extends StatelessWidget {
         ),
       ),
     );
+    if (interactionMode != _ConceptInteractionMode.move || !entry.isAvailable) {
+      return card;
+    }
+    return LongPressDraggable<ConceptReference>(
+      data: entry.reference,
+      onDragUpdate: (details) => onMoveDragUpdate(details.globalPosition),
+      feedback: Material(
+        color: Colors.transparent,
+        child: SizedBox(
+          width: 132,
+          height: height * .55,
+          child: Opacity(opacity: .82, child: card),
+        ),
+      ),
+      childWhenDragging: Opacity(opacity: .35, child: card),
+      child: card,
+    );
   }
 }
 
@@ -903,6 +1187,52 @@ class _UnavailableReference extends StatelessWidget {
               ),
           ],
         ),
+      );
+}
+
+/// Applies only ConceptReference presentation metadata. The source [Photo]
+/// remains untouched, while a persisted normalized frame produces the same
+/// crop on every card size and device.
+class _FramedReferenceImage extends StatelessWidget {
+  const _FramedReferenceImage({
+    super.key,
+    required this.photo,
+    required this.frame,
+    required this.unavailable,
+  });
+
+  final Photo photo;
+  final NormalizedFrame frame;
+  final Widget unavailable;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+        builder: (context, constraints) {
+          final cropWidth = frame.cropRight - frame.cropLeft;
+          final cropHeight = frame.cropBottom - frame.cropTop;
+          final cropScale =
+              1 / (cropWidth < cropHeight ? cropWidth : cropHeight);
+          final cropCenterX = (frame.cropLeft + frame.cropRight - 1) * .5;
+          final cropCenterY = (frame.cropTop + frame.cropBottom - 1) * .5;
+          return ClipRect(
+            child: Transform.translate(
+              offset: Offset(
+                (frame.offsetX + cropCenterX) * constraints.maxWidth * .25,
+                (frame.offsetY + cropCenterY) * constraints.maxHeight * .25,
+              ),
+              child: Transform.scale(
+                key: const Key('concept-reference-frame-transform'),
+                scale: frame.scale * cropScale,
+                child: Image.file(
+                  File(_pathFor(photo)),
+                  fit: BoxFit.cover,
+                  cacheWidth: 480,
+                  errorBuilder: (_, __, ___) => unavailable,
+                ),
+              ),
+            ),
+          );
+        },
       );
 }
 
@@ -1180,3 +1510,376 @@ List<_ConceptReferenceEntry> _resolvedEntries(
 String _pathFor(Photo photo) => photo.isStoredInApp
     ? PhotoPathHelper().getFullPath(photo.fileName)
     : photo.path;
+
+enum _ConceptInteractionMode { select, move, reframe }
+
+/// A move target is intentionally not just a nullable tab id: dropping on
+/// To-do creates a checklist relation and must never clear a named-tab
+/// assignment. All is deliberately absent because it is an aggregate, not a
+/// destination.
+class _MoveTarget {
+  const _MoveTarget.tab(this.tabId) : isTodo = false;
+  const _MoveTarget.todo()
+      : tabId = null,
+        isTodo = true;
+  const _MoveTarget.removeFromTab()
+      : tabId = null,
+        isTodo = false;
+
+  final String? tabId;
+  final bool isTodo;
+}
+
+class _HeaderModeButton extends StatelessWidget {
+  const _HeaderModeButton({
+    required this.buttonKey,
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.onPressed,
+  });
+
+  final String label;
+  final Key buttonKey;
+  final IconData icon;
+  final bool selected;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        key: buttonKey,
+        tooltip: selected ? '$label mode on' : label,
+        isSelected: selected,
+        onPressed: onPressed,
+        icon: Icon(icon),
+      );
+}
+
+Future<void> _showMoveToTabSheet(
+  BuildContext context, {
+  required ConceptReference reference,
+  required List<ConceptTab> tabs,
+  required Future<void> Function(ConceptReference reference, _MoveTarget target)
+      onMove,
+}) =>
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (_) => _MoveToTabSheet(
+        reference: reference,
+        tabs: tabs,
+        onMove: onMove,
+      ),
+    );
+
+class _MoveToTabSheet extends StatefulWidget {
+  const _MoveToTabSheet({
+    required this.reference,
+    required this.tabs,
+    required this.onMove,
+  });
+
+  final ConceptReference reference;
+  final List<ConceptTab> tabs;
+  final Future<void> Function(ConceptReference reference, _MoveTarget target)
+      onMove;
+
+  @override
+  State<_MoveToTabSheet> createState() => _MoveToTabSheetState();
+}
+
+class _MoveToTabSheetState extends State<_MoveToTabSheet> {
+  String _query = '';
+
+  Future<void> _move(_MoveTarget target) async {
+    await widget.onMove(widget.reference, target);
+    if (mounted) Navigator.of(context).pop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visibleTabs = widget.tabs
+        .where((tab) => tab.name.toLowerCase().contains(_query.toLowerCase()))
+        .toList(growable: false);
+    return SafeArea(
+      child: SizedBox(
+        height: 460,
+        child: Column(
+          children: [
+            const ListTile(
+              title: Text('Move to tab'),
+              subtitle: Text('Drag to a visible tab or search every tab here.'),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: TextField(
+                key: const Key('move-to-tab-search'),
+                autofocus: true,
+                onChanged: (value) => setState(() => _query = value),
+                decoration: const InputDecoration(
+                  prefixIcon: Icon(Icons.search),
+                  hintText: 'Search tabs',
+                ),
+              ),
+            ),
+            ListTile(
+              key: Key('move-reference-${widget.reference.id}-to-todo'),
+              leading: const Icon(Icons.check_circle_outline),
+              title: const Text('To-do'),
+              subtitle: const Text('Copies this reference into the checklist'),
+              onTap: () => _move(const _MoveTarget.todo()),
+            ),
+            Expanded(
+              child: ListView(
+                children: [
+                  for (final tab in visibleTabs)
+                    ListTile(
+                      key: Key(
+                          'move-reference-${widget.reference.id}-to-${tab.id}'),
+                      leading: const Icon(Icons.drive_file_move_outline),
+                      title: Text(tab.name),
+                      onTap: () => _move(_MoveTarget.tab(tab.id)),
+                    ),
+                  if (visibleTabs.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.all(24),
+                      child: Center(child: Text('No matching tabs')),
+                    ),
+                  if (widget.reference.tabId != null)
+                    ListTile(
+                      key: Key(
+                          'remove-reference-${widget.reference.id}-from-tab-move'),
+                      leading: const Icon(Icons.remove_circle_outline),
+                      title: const Text('Remove from tab'),
+                      onTap: () => _move(const _MoveTarget.removeFromTab()),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ReframeDialog extends StatefulWidget {
+  const _ReframeDialog({required this.photo, required this.initialFrame});
+
+  final Photo photo;
+  final NormalizedFrame initialFrame;
+
+  @override
+  State<_ReframeDialog> createState() => _ReframeDialogState();
+}
+
+class _ReframeDialogState extends State<_ReframeDialog> {
+  final FocusNode _keyboardFocusNode = FocusNode(debugLabel: 'concept-reframe');
+  late double _cropLeft;
+  late double _cropTop;
+  late double _cropRight;
+  late double _cropBottom;
+  late double _scale;
+  late double _offsetX;
+  late double _offsetY;
+  late double _gestureStartScale;
+  late double _gestureStartOffsetX;
+  late double _gestureStartOffsetY;
+
+  @override
+  void initState() {
+    super.initState();
+    _restoreInitial();
+  }
+
+  void _restoreInitial() {
+    _cropLeft = widget.initialFrame.cropLeft;
+    _cropTop = widget.initialFrame.cropTop;
+    _cropRight = widget.initialFrame.cropRight;
+    _cropBottom = widget.initialFrame.cropBottom;
+    _scale = widget.initialFrame.scale;
+    _offsetX = widget.initialFrame.offsetX;
+    _offsetY = widget.initialFrame.offsetY;
+    _gestureStartScale = _scale;
+    _gestureStartOffsetX = _offsetX;
+    _gestureStartOffsetY = _offsetY;
+  }
+
+  void _resetToIdentity() {
+    final identity = NormalizedFrame.identity();
+    _cropLeft = identity.cropLeft;
+    _cropTop = identity.cropTop;
+    _cropRight = identity.cropRight;
+    _cropBottom = identity.cropBottom;
+    _scale = identity.scale;
+    _offsetX = identity.offsetX;
+    _offsetY = identity.offsetY;
+    _gestureStartScale = _scale;
+    _gestureStartOffsetX = _offsetX;
+    _gestureStartOffsetY = _offsetY;
+  }
+
+  @override
+  void dispose() {
+    _keyboardFocusNode.dispose();
+    super.dispose();
+  }
+
+  KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (event.logicalKey == LogicalKeyboardKey.escape) {
+      Navigator.of(context).pop();
+    } else if (event.logicalKey == LogicalKeyboardKey.enter) {
+      Navigator.of(context).pop(_frame);
+    } else if (event.logicalKey == LogicalKeyboardKey.keyR) {
+      setState(_resetToIdentity);
+    } else if (event.logicalKey == LogicalKeyboardKey.add ||
+        event.logicalKey == LogicalKeyboardKey.equal) {
+      setState(() => _scale = (_scale + .1).clamp(1.0, 4.0));
+    } else if (event.logicalKey == LogicalKeyboardKey.minus) {
+      setState(() => _scale = (_scale - .1).clamp(1.0, 4.0));
+    } else if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+      setState(() => _offsetX = (_offsetX - .1).clamp(-1.0, 1.0));
+    } else if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
+      setState(() => _offsetX = (_offsetX + .1).clamp(-1.0, 1.0));
+    } else if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+      setState(() => _offsetY = (_offsetY - .1).clamp(-1.0, 1.0));
+    } else if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+      setState(() => _offsetY = (_offsetY + .1).clamp(-1.0, 1.0));
+    } else {
+      return KeyEventResult.ignored;
+    }
+    return KeyEventResult.handled;
+  }
+
+  NormalizedFrame get _frame => NormalizedFrame.validated(
+        cropLeft: _cropLeft,
+        cropTop: _cropTop,
+        cropRight: _cropRight,
+        cropBottom: _cropBottom,
+        scale: _scale,
+        offsetX: _offsetX,
+        offsetY: _offsetY,
+      );
+
+  @override
+  Widget build(BuildContext context) => Focus(
+        autofocus: true,
+        focusNode: _keyboardFocusNode,
+        onKeyEvent: _onKeyEvent,
+        child: AlertDialog(
+          title: const Text('Reframe'),
+          contentPadding: const EdgeInsets.fromLTRB(24, 16, 24, 8),
+          content: SizedBox(
+            width: 300,
+            height: 260,
+            child: Column(
+              children: [
+                Expanded(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: LayoutBuilder(
+                      builder: (context, constraints) => Listener(
+                        onPointerSignal: (event) {
+                          if (event is PointerScrollEvent) {
+                            setState(() {
+                              _scale = (_scale +
+                                      (event.scrollDelta.dy < 0 ? .1 : -.1))
+                                  .clamp(1.0, 4.0);
+                            });
+                          }
+                        },
+                        child: GestureDetector(
+                          key: const Key('concept-reframe-viewport'),
+                          behavior: HitTestBehavior.opaque,
+                          onScaleStart: (_) {
+                            _gestureStartScale = _scale;
+                            _gestureStartOffsetX = _offsetX;
+                            _gestureStartOffsetY = _offsetY;
+                          },
+                          onScaleUpdate: (details) => setState(() {
+                            _scale = (_gestureStartScale * details.scale)
+                                .clamp(1.0, 4.0);
+                            // Offset values are normalized against the fixed card
+                            // viewport, so the persisted frame is resolution- and
+                            // device-independent. Extra pan is clamped by domain.
+                            _offsetX = (_gestureStartOffsetX +
+                                    details.focalPointDelta.dx /
+                                        (constraints.maxWidth / 2))
+                                .clamp(-1.0, 1.0);
+                            _offsetY = (_gestureStartOffsetY +
+                                    details.focalPointDelta.dy /
+                                        (constraints.maxHeight / 2))
+                                .clamp(-1.0, 1.0);
+                          }),
+                          child: ClipRect(
+                            child: Transform.translate(
+                              offset: Offset(
+                                _offsetX * constraints.maxWidth * .25,
+                                _offsetY * constraints.maxHeight * .25,
+                              ),
+                              child: Transform.scale(
+                                scale: _scale,
+                                child: Image.file(
+                                  File(_pathFor(widget.photo)),
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (_, __, ___) =>
+                                      const ColoredBox(
+                                    color: Color(0xFF24262B),
+                                    child:
+                                        Center(child: Icon(Icons.broken_image)),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                const Text('Pinch to zoom, drag to position'),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    IconButton(
+                      key: const Key('concept-reframe-zoom-out'),
+                      tooltip: 'Zoom out',
+                      onPressed: () => setState(() {
+                        _scale = (_scale - .1).clamp(1.0, 4.0);
+                      }),
+                      icon: const Icon(Icons.remove),
+                    ),
+                    IconButton(
+                      key: const Key('concept-reframe-zoom-in'),
+                      tooltip: 'Zoom in',
+                      onPressed: () => setState(() {
+                        _scale = (_scale + .1).clamp(1.0, 4.0);
+                      }),
+                      icon: const Icon(Icons.add),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              key: const Key('concept-reframe-reset'),
+              onPressed: () => setState(_resetToIdentity),
+              child: const Text('Reset'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              key: const Key('concept-reframe-done'),
+              onPressed: () => Navigator.of(context).pop(_frame),
+              child: const Text('Done'),
+            ),
+          ],
+        ),
+      );
+}
