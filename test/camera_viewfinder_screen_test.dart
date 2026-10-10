@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 import 'package:photographers_reference_app/src/services/camera/camera_runtime.dart';
 import 'package:photographers_reference_app/src/services/camera/camera_reference_overlay.dart';
 import 'package:photographers_reference_app/src/services/camera/camera_viewfinder_controls.dart';
+import 'package:photographers_reference_app/src/services/camera/camera_capture_persistence.dart';
 import 'package:image/image.dart' as image;
 
 void main() {
@@ -567,6 +569,170 @@ void main() {
     // Continue does not reset the reference visibility/state.
     expect(find.byKey(const Key('camera-reference-overlay')), findsOneWidget);
   });
+
+  testWidgets(
+      'frozen clean still has independent explicit Refma and phone save paths',
+      (tester) async {
+    final runtime = _FakeRuntime(
+      modules: <CameraModuleCapabilities>[backModule],
+      stillImage: MemoryImage(_pngBytes()),
+    );
+    final persistence = _RecordingPersistence();
+    final exporter = _RecordingExporter();
+    await tester.pumpWidget(MaterialApp(
+      home: CameraViewfinderScreen(
+        runtime: runtime,
+        mobilePlatformOverride: true,
+        preferencesStore: MemoryCameraViewfinderPreferencesStore(),
+        capturePersistence: persistence,
+        phoneGalleryExporter: exporter,
+        referenceOverlayLoader: (_, __) async =>
+            CameraReferenceOverlayImage(MemoryImage(_pngBytes())),
+        referenceContext: const CameraReferenceContext(
+          conceptId: 'concept-1',
+          referenceId: 'reference-1',
+          photoId: 'photo-1',
+          sourcePath: '/test/reference.png',
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Freeze preview'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+
+    await tester.tap(find.byKey(const Key('save-to-refma')));
+    await tester.pump();
+    expect(persistence.requests, hasLength(1));
+    expect(persistence.requests.single.still.path,
+        '/not-persisted-in-widget-test.png');
+    expect(persistence.requests.single.metadata['captureSource'],
+        'conceptViewfinder');
+    expect(persistence.requests.single.metadata['sourceReferenceId'],
+        'reference-1');
+    expect(persistence.requests.single.metadata['filmFormat'], '135 · 3:2');
+
+    await tester.tap(find.byKey(const Key('save-to-phone-gallery')));
+    await tester.pump();
+    expect(exporter.paths, <String>['/not-persisted-in-widget-test.png']);
+    // A successful explicit action cannot duplicate its destination on a
+    // second tap while the single frozen still remains on screen.
+    await tester.tap(find.byKey(const Key('save-to-refma')));
+    await tester.tap(find.byKey(const Key('save-to-phone-gallery')));
+    await tester.pump();
+    expect(persistence.requests, hasLength(1));
+    expect(exporter.paths, hasLength(1));
+  });
+
+  testWidgets('failed gallery export remains retryable and reports its error',
+      (tester) async {
+    final runtime = _FakeRuntime(
+      modules: <CameraModuleCapabilities>[backModule],
+      stillImage: MemoryImage(_pngBytes()),
+    );
+    final exporter = _RecordingExporter(failFirst: true);
+    await tester.pumpWidget(MaterialApp(
+      home: CameraViewfinderScreen(
+        runtime: runtime,
+        mobilePlatformOverride: true,
+        preferencesStore: MemoryCameraViewfinderPreferencesStore(),
+        phoneGalleryExporter: exporter,
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Freeze preview'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tap(find.byKey(const Key('save-to-phone-gallery')));
+    await tester.pump();
+    expect(find.text('Allow gallery access.'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('save-to-phone-gallery')));
+    await tester.pump();
+    expect(exporter.paths, hasLength(2));
+  });
+
+  testWidgets('Continue waits for pending saves and retains a managed still',
+      (tester) async {
+    final file = await tester.runAsync(() async {
+      return File('${Directory.systemTemp.path}/refma-managed-retained.jpg')
+        ..writeAsBytesSync(_pngBytes());
+    });
+    addTearDown(() async {
+      if (await file!.exists()) await file.delete();
+    });
+    final refmaSave = _PendingPersistence();
+    final runtime = _FakeRuntime(
+      modules: <CameraModuleCapabilities>[backModule],
+      stillPath: file!.path,
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: CameraViewfinderScreen(
+        runtime: runtime,
+        mobilePlatformOverride: true,
+        preferencesStore: MemoryCameraViewfinderPreferencesStore(),
+        capturePersistence: refmaSave,
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Freeze preview'));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('save-to-refma')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('continue-live-preview')));
+    await tester.pump();
+
+    // The temporary source remains available while persistence is pending.
+    expect(await tester.runAsync(() => file.exists()), isTrue);
+    refmaSave.complete(Photo(
+      id: 'managed',
+      path: file.path,
+      fileName: 'managed.jpg',
+      folderIds: <String>[],
+      tagIds: <String>[],
+      dateAdded: DateTime(2026),
+      sortOrder: 0,
+      mediaType: 'image',
+    ));
+    await tester.pump();
+    await tester.pump();
+    // A repository that uses the managed source path must never have it
+    // cleaned by Continue after its durable save resolves.
+    expect(await tester.runAsync(() => file.exists()), isTrue);
+  });
+
+  testWidgets('Continue waits for a pending phone export before cleanup',
+      (tester) async {
+    final file = await tester.runAsync(() async {
+      return File('${Directory.systemTemp.path}/refma-pending-export.jpg')
+        ..writeAsBytesSync(_pngBytes());
+    });
+    addTearDown(() async {
+      if (await file!.exists()) await file.delete();
+    });
+    final export = _PendingExporter();
+    final runtime = _FakeRuntime(
+      modules: <CameraModuleCapabilities>[backModule],
+      stillPath: file!.path,
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: CameraViewfinderScreen(
+        runtime: runtime,
+        mobilePlatformOverride: true,
+        preferencesStore: MemoryCameraViewfinderPreferencesStore(),
+        phoneGalleryExporter: export,
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Freeze preview'));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('save-to-phone-gallery')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('continue-live-preview')));
+    await tester.pump();
+    expect(await tester.runAsync(() => file.exists()), isTrue);
+    export.complete();
+    await tester.pump();
+  });
 }
 
 Uint8List _pngBytes() {
@@ -610,6 +776,7 @@ class _FakeRuntime implements CameraRuntime {
     required this.modules,
     this.disposalGate,
     this.stillImage,
+    this.stillPath = '/not-persisted-in-widget-test.png',
     this.startErrors = const <String, CameraRuntimeException>{},
   }) : _access = access ?? <CameraAccessStatus>[CameraAccessStatus.granted];
 
@@ -617,6 +784,7 @@ class _FakeRuntime implements CameraRuntime {
   final List<CameraModuleCapabilities> modules;
   final Completer<void>? disposalGate;
   final ImageProvider? stillImage;
+  final String stillPath;
   final Map<String, CameraRuntimeException> startErrors;
   final List<_FakeSession> sessions = <_FakeSession>[];
   int accessCalls = 0;
@@ -640,6 +808,7 @@ class _FakeRuntime implements CameraRuntime {
       module.copyWith(minZoom: 1, maxZoom: 3),
       disposalGate: disposalGate,
       stillImage: stillImage,
+      stillPath: stillPath,
     );
     sessions.add(session);
     return session;
@@ -648,12 +817,14 @@ class _FakeRuntime implements CameraRuntime {
 
 class _FakeSession
     implements CameraZoomPreviewSession, CameraStillCaptureSession {
-  _FakeSession(this.capabilities, {this.disposalGate, this.stillImage});
+  _FakeSession(this.capabilities,
+      {this.disposalGate, this.stillImage, required this.stillPath});
 
   @override
   final CameraModuleCapabilities capabilities;
   final Completer<void>? disposalGate;
   final ImageProvider? stillImage;
+  final String stillPath;
   bool disposed = false;
   bool disposeStarted = false;
   final List<double> zoomLevels = <double>[];
@@ -671,7 +842,7 @@ class _FakeSession
   Future<CameraCapturedStill> captureCleanStill() async {
     captureCalls += 1;
     return CameraCapturedStill(
-      path: '/not-persisted-in-widget-test.png',
+      path: stillPath,
       previewImage: stillImage,
     );
   }
@@ -682,4 +853,60 @@ class _FakeSession
     if (disposalGate != null) await disposalGate!.future;
     disposed = true;
   }
+}
+
+class _RecordingPersistence implements CameraCapturePersistence {
+  final List<CameraCaptureSaveRequest> requests = <CameraCaptureSaveRequest>[];
+
+  @override
+  Future<Photo> saveToRefma(CameraCaptureSaveRequest request) async {
+    requests.add(request);
+    return Photo(
+      id: 'saved-${requests.length}',
+      path: request.still.path,
+      fileName: 'saved.jpg',
+      folderIds: <String>[],
+      tagIds: <String>[],
+      dateAdded: DateTime(2026),
+      sortOrder: 0,
+      mediaType: 'image',
+      captureMetadata: request.metadata,
+    );
+  }
+}
+
+class _RecordingExporter implements PhoneGalleryExporter {
+  _RecordingExporter({this.failFirst = false});
+
+  final bool failFirst;
+  final List<String> paths = <String>[];
+
+  @override
+  Future<void> exportCleanStill(String sourcePath) async {
+    paths.add(sourcePath);
+    if (failFirst && paths.length == 1) {
+      throw const PhoneGalleryExportException(
+        PhoneGalleryExportFailure.permissionDenied,
+        'Allow gallery access.',
+      );
+    }
+  }
+}
+
+class _PendingPersistence implements CameraCapturePersistence {
+  final Completer<Photo> _result = Completer<Photo>();
+
+  @override
+  Future<Photo> saveToRefma(CameraCaptureSaveRequest request) => _result.future;
+
+  void complete(Photo photo) => _result.complete(photo);
+}
+
+class _PendingExporter implements PhoneGalleryExporter {
+  final Completer<void> _result = Completer<void>();
+
+  @override
+  Future<void> exportCleanStill(String sourcePath) => _result.future;
+
+  void complete() => _result.complete();
 }

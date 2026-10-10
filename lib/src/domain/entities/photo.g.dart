@@ -30,6 +30,7 @@ class PhotoAdapter extends TypeAdapter<Photo> {
       videoDuration: fields[12] as String?,
       videoWidth: fields[13] as double?,
       videoHeight: fields[14] as double?,
+      captureMetadata: (fields[15] as Map?)?.cast<String, String>(),
       isStoredInApp: fields[7] as bool,
       geoLocation: (fields[9] as Map?)?.cast<String, double>(),
     );
@@ -38,7 +39,7 @@ class PhotoAdapter extends TypeAdapter<Photo> {
   @override
   void write(BinaryWriter writer, Photo obj) {
     writer
-      ..writeByte(15)
+      ..writeByte(16)
       ..writeByte(0)
       ..write(obj.id)
       ..writeByte(1)
@@ -68,7 +69,9 @@ class PhotoAdapter extends TypeAdapter<Photo> {
       ..writeByte(13)
       ..write(obj.videoWidth)
       ..writeByte(14)
-      ..write(obj.videoHeight);
+      ..write(obj.videoHeight)
+      ..writeByte(15)
+      ..write(obj.captureMetadata);
   }
 
   @override

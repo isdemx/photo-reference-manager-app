@@ -3,6 +3,9 @@
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- Required only by the optional mobile Concept viewfinder. -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Only pre-Android-10 MediaStore needs this. Modern exports use a
+         scoped-media insert and never request broad gallery read access. -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
 
     <application
         android:label="photographers_reference_app"

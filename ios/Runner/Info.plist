@@ -39,6 +39,8 @@
 		<string>This app requires access to your photo library to allow you to upload and manage
 			photos for your reference collection. Your photos will be used for personal reference
 			and display within the app.</string>
+		<key>NSPhotoLibraryAddUsageDescription</key>
+		<string>Refma adds a camera frame only when you choose Save to phone gallery.</string>
 		<key>UIApplicationSupportsIndirectInputEvents</key>
 		<true />
 		<key>UILaunchStoryboardName</key>

@@ -1,15 +1,21 @@
 package app.greenmonster.photographers_reference_app
 
 import android.content.Context
+import android.content.ContentValues
+import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Size
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import kotlin.math.PI
 import kotlin.math.atan
+import java.io.File
 
 class MainActivity : FlutterFragmentActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -23,6 +29,74 @@ class MainActivity : FlutterFragmentActivity() {
             } else {
                 result.notImplemented()
             }
+        }
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "refma/camera_export",
+        ).setMethodCallHandler { call, result ->
+            if (call.method != "saveImageToPhoneGallery") {
+                result.notImplemented()
+                return@setMethodCallHandler
+            }
+            val path = (call.arguments as? Map<*, *>)?.get("path") as? String
+            if (path.isNullOrBlank() || !File(path).isFile) {
+                result.error("source_unavailable", "The temporary camera frame is unavailable.", null)
+                return@setMethodCallHandler
+            }
+            try {
+                saveImageToGallery(path)
+                result.success(true)
+            } catch (error: SecurityException) {
+                result.error("permission_denied", "Allow Refma to add images to your photo gallery.", null)
+            } catch (error: java.io.IOException) {
+                result.error("insufficient_storage", "The phone gallery could not store this image.", null)
+            } catch (error: Exception) {
+                result.error("export_failed", error.message ?: "Could not save this image.", null)
+            }
+        }
+    }
+
+    /** Writes only the native camera file into MediaStore. Flutter overlay
+     * widgets are never rasterized or supplied to this method. */
+    @Throws(java.io.IOException::class, SecurityException::class)
+    private fun saveImageToGallery(sourcePath: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            throw SecurityException("Gallery write permission was not granted")
+        }
+        val source = File(sourcePath)
+        val extension = source.extension.lowercase()
+        val mime = when (extension) {
+            "png" -> "image/png"
+            "heic", "heif" -> "image/heic"
+            "webp" -> "image/webp"
+            else -> "image/jpeg"
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "REFMA_${System.currentTimeMillis()}.$extension")
+            put(MediaStore.Images.Media.MIME_TYPE, mime)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Refma")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        val resolver = contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw java.io.IOException("Could not create a gallery destination")
+        try {
+            source.inputStream().use { input ->
+                resolver.openOutputStream(uri)?.use { output -> input.copyTo(output) }
+                    ?: throw java.io.IOException("Could not open a gallery destination")
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+        } catch (error: Exception) {
+            resolver.delete(uri, null, null)
+            throw error
         }
     }
 

@@ -10,11 +10,13 @@ import 'package:photographers_reference_app/src/data/utils/get_ios_temporary_dir
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 import 'package:photographers_reference_app/src/domain/repositories/photo_deletion_observer.dart';
 import 'package:photographers_reference_app/src/domain/repositories/photo_repository.dart';
+import 'package:photographers_reference_app/src/services/camera/camera_capture_persistence.dart';
 import 'package:photographers_reference_app/src/utils/_determine_media_type.dart';
 import 'package:photographers_reference_app/src/utils/media_file_name_helper.dart';
 import 'package:photographers_reference_app/src/utils/platform_utils.dart';
 
-class PhotoRepositoryImpl implements PhotoRepository {
+class PhotoRepositoryImpl
+    implements PhotoRepository, CameraUncompressedCaptureRepository {
   final Box<Photo> photoBox;
   final PhotoDeletionObserver? photoDeletionObserver;
 
@@ -90,6 +92,10 @@ class PhotoRepositoryImpl implements PhotoRepository {
       rethrow;
     }
   }
+
+  @override
+  Future<void> addCameraCapture(Photo photo) =>
+      addPhoto(photo, compressSizeKb: 0);
 
   Future<Directory> _getAppPhotosDirectory() async {
     final appDir = await getApplicationDocumentsDirectory();

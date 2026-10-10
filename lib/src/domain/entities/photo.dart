@@ -51,6 +51,14 @@ class Photo extends HiveObject {
   @HiveField(14)
   double? videoHeight;
 
+  /// Non-destructive capture context for images created by the Concept
+  /// viewfinder.  This stays with the ordinary Gallery [Photo] rather than
+  /// making camera captures a separate media type or silently adding them to a
+  /// Concept.  Values are deliberately primitive so old databases simply read
+  /// this field as null.
+  @HiveField(15)
+  final Map<String, String>? captureMetadata;
+
   Photo({
     required this.id,
     required this.path,
@@ -65,6 +73,7 @@ class Photo extends HiveObject {
     this.videoDuration,
     this.videoWidth,
     this.videoHeight,
+    this.captureMetadata,
     this.isStoredInApp = false,
     this.geoLocation,
   });
@@ -91,6 +100,7 @@ class Photo extends HiveObject {
     String? videoDuration,
     double? videoWidth,
     double? videoHeight,
+    Map<String, String>? captureMetadata,
     bool? isStoredInApp,
     Map<String, double>? geoLocation,
   }) {
@@ -108,6 +118,7 @@ class Photo extends HiveObject {
       videoDuration: videoDuration ?? this.videoDuration,
       videoWidth: videoWidth ?? this.videoWidth,
       videoHeight: videoHeight ?? this.videoHeight,
+      captureMetadata: captureMetadata ?? this.captureMetadata,
       isStoredInApp: isStoredInApp ?? this.isStoredInApp,
       geoLocation: geoLocation ?? this.geoLocation,
     );
@@ -128,6 +139,9 @@ class Photo extends HiveObject {
       videoDuration: json['videoDuration'],
       videoWidth: (json['videoWidth'] as num?)?.toDouble(),
       videoHeight: (json['videoHeight'] as num?)?.toDouble(),
+      captureMetadata: json['captureMetadata'] == null
+          ? null
+          : Map<String, String>.from(json['captureMetadata'] as Map),
       isStoredInApp: json['isStoredInApp'] ?? false,
       geoLocation: json['geoLocation'] != null
           ? Map<String, double>.from(json['geoLocation'])
@@ -150,6 +164,7 @@ class Photo extends HiveObject {
       'videoDuration': videoDuration,
       'videoWidth': videoWidth,
       'videoHeight': videoHeight,
+      'captureMetadata': captureMetadata,
       'isStoredInApp': isStoredInApp,
       'geoLocation': geoLocation,
     };

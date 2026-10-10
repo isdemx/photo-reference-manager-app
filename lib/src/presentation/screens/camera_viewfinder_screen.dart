@@ -4,7 +4,12 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:photographers_reference_app/src/data/repositories/photo_repository_impl.dart';
+import 'package:photographers_reference_app/src/domain/entities/photo.dart';
+import 'package:photographers_reference_app/src/presentation/bloc/photo_bloc.dart';
+import 'package:photographers_reference_app/src/services/camera/camera_capture_persistence.dart';
 import 'package:photographers_reference_app/src/services/camera/camera_runtime.dart';
 import 'package:photographers_reference_app/src/services/camera/camera_reference_overlay.dart';
 import 'package:photographers_reference_app/src/services/camera/camera_viewfinder_controls.dart';
@@ -24,6 +29,8 @@ class CameraViewfinderScreen extends StatefulWidget {
     this.runtime,
     this.preferencesStore,
     this.referenceOverlayLoader,
+    this.capturePersistence,
+    this.phoneGalleryExporter,
     this.mobilePlatformOverride,
   });
 
@@ -40,6 +47,9 @@ class CameraViewfinderScreen extends StatefulWidget {
   /// Injectable image decode seam. Production prepares a source image once
   /// per mode change; tests can supply an in-memory reference without files.
   final CameraReferenceOverlayLoader? referenceOverlayLoader;
+
+  final CameraCapturePersistence? capturePersistence;
+  final PhoneGalleryExporter? phoneGalleryExporter;
 
   /// Widget-test seam. Production always uses [isMobilePlatform].
   final bool? mobilePlatformOverride;
@@ -223,6 +233,8 @@ class _CameraViewfinderScreenState extends State<CameraViewfinderScreen>
         preferencesStore: widget.preferencesStore ??
             const HiveCameraViewfinderPreferencesStore(),
         referenceOverlayLoader: widget.referenceOverlayLoader,
+        capturePersistence: widget.capturePersistence,
+        phoneGalleryExporter: widget.phoneGalleryExporter,
       );
     }
     return _CameraStatusScreen(
@@ -269,6 +281,8 @@ class _LiveCameraViewfinder extends StatefulWidget {
     required this.referenceContext,
     required this.preferencesStore,
     required this.referenceOverlayLoader,
+    required this.capturePersistence,
+    required this.phoneGalleryExporter,
   });
 
   final CameraPreviewSession session;
@@ -277,6 +291,8 @@ class _LiveCameraViewfinder extends StatefulWidget {
   final CameraReferenceContext? referenceContext;
   final CameraViewfinderPreferencesStore preferencesStore;
   final CameraReferenceOverlayLoader? referenceOverlayLoader;
+  final CameraCapturePersistence? capturePersistence;
+  final PhoneGalleryExporter? phoneGalleryExporter;
 
   @override
   State<_LiveCameraViewfinder> createState() => _LiveCameraViewfinderState();
@@ -298,6 +314,12 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
   CameraOverlayTransform _frozenTransform = const CameraOverlayTransform();
   CameraOverlayTransform? _frozenTransformAtGestureStart;
   bool _capturingStill = false;
+  bool _savingToRefma = false;
+  bool _exportingToPhone = false;
+  String? _savedRefmaPhotoId;
+  bool _exportedToPhone = false;
+  final Set<Future<void>> _pendingStillPersistence = <Future<void>>{};
+  final Set<String> _retainedStillPaths = <String>{};
   int _referenceLoadGeneration = 0;
   late final CameraReferenceOverlayCache _referenceCache;
 
@@ -387,6 +409,8 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
       setState(() {
         _frozenStill = still;
         _frozenTransform = const CameraOverlayTransform();
+        _savedRefmaPhotoId = null;
+        _exportedToPhone = false;
       });
     } catch (_) {
       if (mounted) {
@@ -405,8 +429,147 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
       _frozenStill = null;
       _frozenTransform = const CameraOverlayTransform();
       _frozenTransformAtGestureStart = null;
+      _savedRefmaPhotoId = null;
+      _exportedToPhone = false;
     });
-    if (still != null) unawaited(_discardTemporaryStill(still));
+    if (still != null) unawaited(_cleanupAfterPersistence(still));
+  }
+
+  CameraCaptureSaveRequest? _saveRequest() {
+    final still = _frozenStill;
+    if (still == null) return null;
+    return CameraCaptureSaveRequest(
+      still: still,
+      formatLabel: _preferences.format == FilmWindowFormat.custom
+          ? _preferences.customWindow?.label ?? 'Custom'
+          : _preferences.format.label,
+      focalLengthMm: _preferences.selectedLensMm,
+      referenceContext: widget.referenceContext,
+    );
+  }
+
+  CameraCapturePersistence _resolveCapturePersistence() =>
+      widget.capturePersistence ??
+      RepositoryCameraCapturePersistence(
+        RepositoryProvider.of<PhotoRepositoryImpl>(context),
+      );
+
+  Future<void> _saveToRefma() async {
+    final request = _saveRequest();
+    if (request == null || _savingToRefma || _savedRefmaPhotoId != null) return;
+    setState(() => _savingToRefma = true);
+    Future<Photo>? save;
+    Future<void>? saveBarrier;
+    try {
+      save = _resolveCapturePersistence().saveToRefma(request).then((photo) {
+        // This callback is deliberately part of the tracked operation, so a
+        // simultaneous Continue cannot clean a managed-path capture in the
+        // microtask gap between durable save and lifecycle bookkeeping.
+        if (photo.path == request.still.path) {
+          _retainedStillPaths.add(request.still.path);
+        }
+        return photo;
+      });
+      saveBarrier = _trackStillPersistence(save);
+      final photo = await save;
+      if (!mounted) return;
+      // Most camera plugins return a cache file and the repository copies it.
+      // A plugin is nevertheless allowed to return a file already in Refma's
+      // managed media directory. In that case PhotoRepository deliberately
+      // retains the same path, so Continue/dispose must not delete it.
+      // Durable Gallery write succeeded. Refreshing its BLoC projection cannot
+      // alter the save transaction or the clean source pixel data.
+      try {
+        context.read<PhotoBloc>().add(LoadPhotos());
+      } on ProviderNotFoundException {
+        // Lightweight viewfinder hosts (including platform/widget harnesses)
+        // need not own the Gallery projection. The repository write remains
+        // valid and the next normal Gallery entry will read it from storage.
+      }
+      setState(() => _savedRefmaPhotoId = photo.id);
+      _showSaveMessage('Saved to Refma Gallery.');
+    } on CameraCapturePersistenceException catch (error) {
+      if (mounted) _showSaveMessage(error.message);
+    } catch (_) {
+      if (mounted) _showSaveMessage('Refma could not save this frame.');
+    } finally {
+      if (saveBarrier != null) {
+        // A previously requested Continue/dispose may now safely clean a
+        // non-retained cache still. No await is required for UI responsiveness.
+        final still = _frozenStill;
+        if (still == null) unawaited(_cleanupAfterPersistence(request.still));
+      }
+      if (mounted) setState(() => _savingToRefma = false);
+    }
+  }
+
+  Future<void> _exportToPhoneGallery() async {
+    final still = _frozenStill;
+    if (still == null || _exportingToPhone || _exportedToPhone) return;
+    setState(() => _exportingToPhone = true);
+    Future<void>? export;
+    Future<void>? exportBarrier;
+    try {
+      export =
+          (widget.phoneGalleryExporter ?? const NativePhoneGalleryExporter())
+              .exportCleanStill(still.path);
+      exportBarrier = _trackStillPersistence(export);
+      await export;
+      if (!mounted) return;
+      setState(() => _exportedToPhone = true);
+      _showSaveMessage('Saved to phone gallery.');
+    } on PhoneGalleryExportException catch (error) {
+      if (mounted) _showGalleryExportError(error);
+    } catch (_) {
+      if (mounted) _showSaveMessage('Could not save to the phone gallery.');
+    } finally {
+      if (exportBarrier != null) {
+        if (_frozenStill == null) unawaited(_cleanupAfterPersistence(still));
+      }
+      if (mounted) setState(() => _exportingToPhone = false);
+    }
+  }
+
+  Future<void> _trackStillPersistence<T>(Future<T> operation) {
+    // Normalise typed futures so both Refma and phone saves participate in
+    // the same cleanup barrier without changing their original error flow.
+    final barrier = operation.then<void>((_) {}, onError: (_, __) {});
+    _pendingStillPersistence.add(barrier);
+    // Do not make [barrier] wait on a callback which refers to itself. That
+    // creates a circular completion dependency in a dispose/Continue race.
+    unawaited(barrier.then<void>(
+      (_) => _pendingStillPersistence.remove(barrier),
+      onError: (_, __) => _pendingStillPersistence.remove(barrier),
+    ));
+    return barrier;
+  }
+
+  Future<void> _cleanupAfterPersistence(CameraCapturedStill still) async {
+    if (_pendingStillPersistence.isNotEmpty) {
+      await Future.wait<void>(_pendingStillPersistence.toList());
+    }
+    if (_retainedStillPaths.contains(still.path)) return;
+    await _discardTemporaryStill(still);
+  }
+
+  void _showSaveMessage(String message) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  void _showGalleryExportError(PhoneGalleryExportException error) {
+    final denied = error.failure == PhoneGalleryExportFailure.permissionDenied;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(error.message),
+        action: denied
+            ? SnackBarAction(
+                label: 'Settings',
+                onPressed: () => unawaited(openAppSettings()),
+              )
+            : null,
+      ),
+    );
   }
 
   Future<void> _discardTemporaryStill(CameraCapturedStill still) async {
@@ -425,7 +588,7 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
   @override
   void dispose() {
     final still = _frozenStill;
-    if (still != null) unawaited(_discardTemporaryStill(still));
+    if (still != null) unawaited(_cleanupAfterPersistence(still));
     super.dispose();
   }
 
@@ -712,34 +875,111 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
               ),
             ),
             Positioned(
-              right: 26,
-              bottom: 150,
-              child: Semantics(
-                button: true,
-                label: frozen ? 'Continue live preview' : 'Freeze preview',
-                child: FloatingActionButton.small(
-                  heroTag: 'concept-camera-freeze',
-                  tooltip: frozen ? 'Continue' : 'Freeze preview',
-                  onPressed: frozen
-                      ? _continueLivePreview
-                      : widget.session is CameraStillCaptureSession &&
-                              !_capturingStill
-                          ? _freezePreview
-                          : null,
-                  child: _capturingStill
-                      ? const SizedBox.square(
-                          dimension: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : Icon(frozen ? Icons.play_arrow : Icons.camera),
-                ),
-              ),
+              right: 20,
+              bottom: 146,
+              child: frozen
+                  ? _FrozenSaveActions(
+                      savingToRefma: _savingToRefma,
+                      exportingToPhone: _exportingToPhone,
+                      savedToRefma: _savedRefmaPhotoId != null,
+                      exportedToPhone: _exportedToPhone,
+                      onSaveToRefma: _saveToRefma,
+                      onExportToPhone: _exportToPhoneGallery,
+                      onContinue: _continueLivePreview,
+                    )
+                  : Semantics(
+                      button: true,
+                      label: 'Freeze preview',
+                      child: FloatingActionButton.small(
+                        heroTag: 'concept-camera-freeze',
+                        tooltip: 'Freeze preview',
+                        onPressed:
+                            widget.session is CameraStillCaptureSession &&
+                                    !_capturingStill
+                                ? _freezePreview
+                                : null,
+                        child: _capturingStill
+                            ? const SizedBox.square(
+                                dimension: 18,
+                                child:
+                                    CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.camera),
+                      ),
+                    ),
             ),
           ],
         ),
       ),
     );
   }
+}
+
+class _FrozenSaveActions extends StatelessWidget {
+  const _FrozenSaveActions({
+    required this.savingToRefma,
+    required this.exportingToPhone,
+    required this.savedToRefma,
+    required this.exportedToPhone,
+    required this.onSaveToRefma,
+    required this.onExportToPhone,
+    required this.onContinue,
+  });
+
+  final bool savingToRefma;
+  final bool exportingToPhone;
+  final bool savedToRefma;
+  final bool exportedToPhone;
+  final VoidCallback onSaveToRefma;
+  final VoidCallback onExportToPhone;
+  final VoidCallback onContinue;
+
+  @override
+  Widget build(BuildContext context) => Material(
+        color: Colors.black.withValues(alpha: .68),
+        borderRadius: BorderRadius.circular(18),
+        child: Padding(
+          padding: const EdgeInsets.all(6),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              IconButton(
+                key: const Key('save-to-refma'),
+                tooltip: savedToRefma ? 'Saved to Refma' : 'Save to Refma',
+                onPressed: savedToRefma || savingToRefma ? null : onSaveToRefma,
+                icon: savingToRefma
+                    ? const SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : Icon(savedToRefma ? Icons.check : Icons.save_alt),
+              ),
+              IconButton(
+                key: const Key('save-to-phone-gallery'),
+                tooltip: exportedToPhone
+                    ? 'Saved to phone gallery'
+                    : 'Save to phone gallery',
+                onPressed: exportedToPhone || exportingToPhone
+                    ? null
+                    : onExportToPhone,
+                icon: exportingToPhone
+                    ? const SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : Icon(exportedToPhone ? Icons.check : Icons.add_to_photos),
+              ),
+              const Divider(height: 8),
+              IconButton(
+                key: const Key('continue-live-preview'),
+                tooltip: 'Continue',
+                onPressed: onContinue,
+                icon: const Icon(Icons.play_arrow),
+              ),
+            ],
+          ),
+        ),
+      );
 }
 
 /// The preview stack deliberately has no save action. It paints a live session
