@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' hide Category;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:hive_flutter/hive_flutter.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 // desktop_multi_window не обязателен здесь, но пускай остаётся — окно создаётся из сервиса
@@ -15,15 +16,18 @@ import 'package:photographers_reference_app/src/data/repositories/category_repos
 import 'package:photographers_reference_app/src/data/repositories/collage_repository_impl.dart';
 import 'package:photographers_reference_app/src/data/repositories/folder_repository_impl.dart';
 import 'package:photographers_reference_app/src/data/repositories/photo_repository_impl.dart';
+import 'package:photographers_reference_app/src/data/repositories/hive_concept_repository.dart';
 import 'package:photographers_reference_app/src/data/repositories/tag_repository_impl.dart';
 
 import 'package:photographers_reference_app/src/domain/entities/category.dart';
 import 'package:photographers_reference_app/src/domain/entities/collage.dart';
 import 'package:photographers_reference_app/src/domain/entities/folder.dart';
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
+import 'package:photographers_reference_app/src/domain/repositories/concept_repository.dart';
 import 'package:photographers_reference_app/src/domain/entities/tag.dart';
 import 'package:photographers_reference_app/src/domain/entities/user_settings.dart';
 import 'package:photographers_reference_app/src/domain/entities/tag_category.dart';
+import 'package:photographers_reference_app/src/storage/concept_hive_bootstrap.dart';
 // ==== BLoC / UI ====
 import 'package:photographers_reference_app/src/presentation/bloc/category_bloc.dart';
 import 'package:photographers_reference_app/src/presentation/bloc/collage_bloc.dart';
@@ -226,6 +230,7 @@ class _AppBootstrapData {
     required this.photoBox,
     required this.collageBox,
     required this.tagCategoryBox,
+    required this.conceptRepository,
   });
 
   final Box<Tag> tagBox;
@@ -234,6 +239,7 @@ class _AppBootstrapData {
   final Box<Photo> photoBox;
   final Box<Collage> collageBox;
   final Box<TagCategory> tagCategoryBox;
+  final HiveConceptRepository conceptRepository;
 }
 
 Future<_AppBootstrapData> _loadAppBootstrapData() async {
@@ -243,6 +249,16 @@ Future<_AppBootstrapData> _loadAppBootstrapData() async {
   final photoBox = await Hive.openBox<Photo>('photos');
   final collageBox = await Hive.openBox<Collage>('collages');
   final tagCategoryBox = await Hive.openBox<TagCategory>('tag_categories');
+  // Additive C03 bootstrap. Legacy box names and their opening sequence above
+  // remain intentionally untouched so an existing database can upgrade safely.
+  await openConceptHiveBoxes();
+  final conceptRepository = createHiveConceptRepository(
+    documentsDirectory: await getApplicationDocumentsDirectory(),
+    photoExists: photoBox.containsKey,
+  );
+  await conceptRepository.reconcilePendingPhotoDeletionIntents(
+    photoExists: photoBox.containsKey,
+  );
 
   final tagRepository = TagRepositoryImpl(tagBox);
   await tagRepository.initializeDefaultTags();
@@ -260,6 +276,7 @@ Future<_AppBootstrapData> _loadAppBootstrapData() async {
     photoBox: photoBox,
     collageBox: collageBox,
     tagCategoryBox: tagCategoryBox,
+    conceptRepository: conceptRepository,
   );
 }
 
@@ -334,6 +351,7 @@ class _AppBootstrapState extends State<_AppBootstrap> {
       photoBox: _data.photoBox,
       collageBox: _data.collageBox,
       tagCategoryBox: _data.tagCategoryBox,
+      conceptRepository: _data.conceptRepository,
       initialArgs: widget.initialArgs,
     );
   }
@@ -380,6 +398,7 @@ void _registerAdaptersSafely() {
       () => Hive.registerAdapter(CollageTextItemAdapter())); // typeId = 104
   safeRegister(
       () => Hive.registerAdapter(TagCategoryAdapter())); // typeId = 200
+  registerConceptHiveAdapters();
 }
 
 Map<String, dynamic> _safeDecode(String s) {
@@ -496,6 +515,7 @@ class MyApp extends StatelessWidget {
   final Box<Photo> photoBox;
   final Box<Collage> collageBox;
   final Box<TagCategory> tagCategoryBox;
+  final HiveConceptRepository conceptRepository;
   final Map<String, dynamic> initialArgs;
 
   const MyApp({
@@ -505,6 +525,7 @@ class MyApp extends StatelessWidget {
     required this.photoBox,
     required this.collageBox,
     required this.tagCategoryBox,
+    required this.conceptRepository,
     required this.initialArgs,
     super.key,
   });
@@ -516,7 +537,13 @@ class MyApp extends StatelessWidget {
       providers: [
         RepositoryProvider(create: (_) => CategoryRepositoryImpl(categoryBox)),
         RepositoryProvider(create: (_) => FolderRepositoryImpl(folderBox)),
-        RepositoryProvider(create: (_) => PhotoRepositoryImpl(photoBox)),
+        RepositoryProvider<ConceptRepository>.value(value: conceptRepository),
+        RepositoryProvider(
+          create: (_) => PhotoRepositoryImpl(
+            photoBox,
+            photoDeletionObserver: conceptRepository,
+          ),
+        ),
         RepositoryProvider(create: (_) => TagRepositoryImpl(tagBox)),
         RepositoryProvider(create: (_) => CollageRepositoryImpl(collageBox)),
         RepositoryProvider(

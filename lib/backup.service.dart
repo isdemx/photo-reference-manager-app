@@ -1,5 +1,5 @@
 import 'dart:io';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
@@ -15,8 +15,10 @@ import 'package:photographers_reference_app/src/domain/entities/folder.dart';
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 import 'package:photographers_reference_app/src/domain/entities/tag.dart';
 import 'package:photographers_reference_app/src/domain/entities/tag_category.dart';
+import 'package:photographers_reference_app/src/domain/entities/concept.dart';
 import 'package:photographers_reference_app/src/services/app_reload_service.dart';
 import 'package:photographers_reference_app/src/services/backup_payload.dart';
+import 'package:photographers_reference_app/src/storage/concept_storage_contract.dart';
 
 enum _BackupPhase {
   preparing,
@@ -241,7 +243,39 @@ class BackupService {
     if (Hive.isBoxOpen('tag_categories')) {
       await Hive.box<TagCategory>('tag_categories').flush();
     }
+    if (Hive.isBoxOpen(ConceptHiveBoxes.concepts)) {
+      await Hive.box<Concept>(ConceptHiveBoxes.concepts).flush();
+    }
+    if (Hive.isBoxOpen(ConceptHiveBoxes.conceptReferences)) {
+      await Hive.box<ConceptReference>(ConceptHiveBoxes.conceptReferences)
+          .flush();
+    }
+    if (Hive.isBoxOpen(ConceptHiveBoxes.conceptTabs)) {
+      await Hive.box<ConceptTab>(ConceptHiveBoxes.conceptTabs).flush();
+    }
+    if (Hive.isBoxOpen(ConceptHiveBoxes.conceptTodos)) {
+      await Hive.box<ConceptTodo>(ConceptHiveBoxes.conceptTodos).flush();
+    }
+    if (Hive.isBoxOpen(ConceptHiveBoxes.canvasDocuments)) {
+      await Hive.box<CanvasDocument>(ConceptHiveBoxes.canvasDocuments).flush();
+    }
+    if (Hive.isBoxOpen(ConceptHiveBoxes.canvasInstances)) {
+      await Hive.box<CanvasInstance>(ConceptHiveBoxes.canvasInstances).flush();
+    }
+    if (Hive.isBoxOpen(ConceptHiveBoxes.shootMemo)) {
+      await Hive.box<ShootMemo>(ConceptHiveBoxes.shootMemo).flush();
+    }
+    if (Hive.isBoxOpen(ConceptHiveBoxes.managedMediaAssets)) {
+      await Hive.box<ManagedMediaAsset>(ConceptHiveBoxes.managedMediaAssets)
+          .flush();
+    }
+    if (Hive.isBoxOpen(ConceptHiveBoxes.cameraPreferences)) {
+      await Hive.box<dynamic>(ConceptHiveBoxes.cameraPreferences).flush();
+    }
   }
+
+  @visibleForTesting
+  static Future<void> flushOpenBoxesForTesting() => _flushOpenBoxes();
 
   /// Собираем ZIP-файл.
   static Future<String> _buildZip({

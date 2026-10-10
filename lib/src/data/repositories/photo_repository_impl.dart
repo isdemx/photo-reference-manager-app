@@ -8,6 +8,7 @@ import 'package:path/path.dart' as path_package;
 import 'package:photographers_reference_app/src/data/utils/compress_photo_isolate.dart';
 import 'package:photographers_reference_app/src/data/utils/get_ios_temporary_directory.dart';
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
+import 'package:photographers_reference_app/src/domain/repositories/photo_deletion_observer.dart';
 import 'package:photographers_reference_app/src/domain/repositories/photo_repository.dart';
 import 'package:photographers_reference_app/src/utils/_determine_media_type.dart';
 import 'package:photographers_reference_app/src/utils/media_file_name_helper.dart';
@@ -15,8 +16,9 @@ import 'package:photographers_reference_app/src/utils/platform_utils.dart';
 
 class PhotoRepositoryImpl implements PhotoRepository {
   final Box<Photo> photoBox;
+  final PhotoDeletionObserver? photoDeletionObserver;
 
-  PhotoRepositoryImpl(this.photoBox);
+  PhotoRepositoryImpl(this.photoBox, {this.photoDeletionObserver});
 
   @override
   Future<void> addPhoto(Photo photo, {int compressSizeKb = 300}) async {
@@ -123,6 +125,9 @@ class PhotoRepositoryImpl implements PhotoRepository {
     try {
       final photo = photoBox.get(id);
       if (photo != null) {
+        // Persist the cross-aggregate intent before altering the source. A
+        // later crash or notifier failure is recoverable at next bootstrap.
+        await photoDeletionObserver?.preparePhotoDeletion(id, DateTime.now());
         if (photo.isStoredInApp) {
           final photosDir = await _getAppPhotosDirectory();
           final mediaPaths = <String>{
@@ -144,6 +149,11 @@ class PhotoRepositoryImpl implements PhotoRepository {
           }
         }
         await photoBox.delete(id);
+        // Concept keeps a non-owning historical link. Notify only after the
+        // Gallery record is gone so consumers cannot resurrect it on a failed
+        // delete. The Concept notifier marks non-owning links as orphaned;
+        // it never mutates the Gallery record or its media file.
+        await photoDeletionObserver?.onPhotoDeleted(id, DateTime.now());
         debugPrint('Deleted photo with id: $id from Hive');
       } else {
         debugPrint('Photo with id: $id not found');
