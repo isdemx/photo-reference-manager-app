@@ -135,6 +135,30 @@ double? zoomForFilmFocalLength({
   return zoom.clamp(minimumZoom, maximumZoom).toDouble();
 }
 
+/// Best-effort zoom for a device that has not supplied an optical
+/// calibration yet. This is intentionally labelled as approximate in the
+/// viewfinder: it preserves the photographer's framing workflow instead of
+/// making the lens rail look interactive while doing nothing. When a real
+/// calibration is available, [zoomForFilmFocalLength] always wins.
+double? approximateZoomForFilmFocalLength({
+  required double focalLengthMm,
+  required double? minimumZoom,
+  required double? maximumZoom,
+  double baseEquivalentFocalLengthMm = 26,
+}) {
+  if (focalLengthMm <= 0 ||
+      baseEquivalentFocalLengthMm <= 0 ||
+      minimumZoom == null ||
+      maximumZoom == null ||
+      minimumZoom <= 0 ||
+      maximumZoom < minimumZoom) {
+    return null;
+  }
+  return (focalLengthMm / baseEquivalentFocalLengthMm)
+      .clamp(minimumZoom, maximumZoom)
+      .toDouble();
+}
+
 double nearestFilmFocalLength(Iterable<double> values, double desired) {
   final available = values.toList(growable: false);
   if (available.isEmpty) {
