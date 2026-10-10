@@ -59,6 +59,7 @@ String _formatMm(double value) => value == value.roundToDouble()
 /// The standard 35 mm lenses available as *candidate* marks. The calibrated
 /// module decides which of these are actually reachable.
 const List<double> standardFilmFocalLengths = <double>[
+  13,
   16,
   18,
   24,
@@ -69,6 +70,7 @@ const List<double> standardFilmFocalLengths = <double>[
   85,
   105,
   110,
+  135,
 ];
 
 /// Pure C13 FOV helpers. Keeping these separate makes the no-universal-lens

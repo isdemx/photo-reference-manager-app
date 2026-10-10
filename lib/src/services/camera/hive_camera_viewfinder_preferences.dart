@@ -36,11 +36,12 @@ class HiveCameraViewfinderPreferencesStore
         width != null && height != null && width > 0 && height > 0
             ? CameraFilmWindow(widthMm: width, heightMm: height)
             : null;
+    final storedQuickLenses = _readLensList(box.get(_quickLensesKey),
+        fallback: standardFilmFocalLengths);
     return CameraViewfinderPreferences(
       format: format.isEmpty ? FilmWindowFormat.format135 : format.first,
       customWindow: customWindow,
-      quickLenses: _readLensList(box.get(_quickLensesKey),
-          fallback: standardFilmFocalLengths),
+      quickLenses: _upgradeLegacyDefaultRack(storedQuickLenses),
       customLenses: _readLensList(box.get(_customLensesKey)),
       selectedLensMm: _asDouble(box.get(_selectedLensKey)) ?? 35,
     );
@@ -77,6 +78,16 @@ class HiveCameraViewfinderPreferencesStore
     }.toList()
       ..sort();
     return sorted;
+  }
+
+  /// Existing installs stored the original stock rack before 13 mm and
+  /// 135 mm existed. Upgrade only that exact default, never a photographer's
+  /// deliberately curated rack.
+  static List<double> _upgradeLegacyDefaultRack(List<double> values) {
+    const legacyDefault = <double>[16, 18, 24, 28, 35, 50, 55, 85, 105, 110];
+    final isLegacyDefault = values.length == legacyDefault.length &&
+        values.every(legacyDefault.contains);
+    return isLegacyDefault ? List<double>.of(standardFilmFocalLengths) : values;
   }
 
   static double? _asDouble(Object? value) =>

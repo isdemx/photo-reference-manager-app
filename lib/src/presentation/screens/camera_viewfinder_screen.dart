@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -157,7 +156,18 @@ class _CameraViewfinderScreenState extends State<CameraViewfinderScreen>
       final backModules = modules
           .where((item) => item.lensDirection.name == 'back')
           .toList(growable: false);
-      final back = backModules.firstOrNull;
+      // A planning finder should start at the widest real rear module. The
+      // previous first-item choice usually selected the wide 1× camera, even
+      // when iOS had already exposed a calibrated ultra-wide 0.5× module.
+      final rankedBackModules = List<CameraModuleCapabilities>.of(backModules)
+        ..sort((a, b) {
+          final aMinimum = a.fovCalibration.minimumEquivalentFocalLengthMm ??
+              double.infinity;
+          final bMinimum = b.fovCalibration.minimumEquivalentFocalLengthMm ??
+              double.infinity;
+          return aMinimum.compareTo(bMinimum);
+        });
+      final back = rankedBackModules.firstOrNull;
       final module = preferred ?? back ?? modules.first;
       final session = await _runtime.start(module);
       if (_isStale(generation)) {
@@ -640,9 +650,24 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
         preferred: _preferences.requestedLenses,
       );
 
-  List<double> get _displayLenses => _selectableLenses.isEmpty
-      ? _preferences.requestedLenses
-      : _selectableLenses;
+  List<double> get _displayLenses {
+    final base = _capability.fovCalibration.minimumEquivalentFocalLengthMm;
+    final minimumZoom = _capability.minZoom;
+    final maximumZoom = _capability.maxZoom;
+    if (base != null &&
+        minimumZoom != null &&
+        maximumZoom != null &&
+        base > 0) {
+      final minimum = base * minimumZoom;
+      final maximum = base * maximumZoom;
+      return _preferences.requestedLenses
+          .where((focal) => focal >= minimum - .001 && focal <= maximum + .001)
+          .toList(growable: false);
+    }
+    return _selectableLenses.isEmpty
+        ? _preferences.requestedLenses
+        : _selectableLenses;
+  }
 
   Future<void> _ensureReachableSelection() async {
     if (!_preferencesReady) return;
@@ -673,6 +698,8 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
           focalLengthMm: focalLengthMm,
           minimumZoom: _capability.minZoom,
           maximumZoom: _capability.maxZoom,
+          baseEquivalentFocalLengthMm:
+              _capability.fovCalibration.minimumEquivalentFocalLengthMm ?? 26,
         );
     final session = widget.session;
     if (zoom != null && session is CameraZoomPreviewSession) {
@@ -849,51 +876,55 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
                         top: guideTop,
                         width: guide.width,
                         height: guide.height,
-                        child: SizedBox(
-                          width: guide.width,
-                          height: guide.height,
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              DecoratedBox(
-                                decoration: BoxDecoration(
-                                  border: Border.all(
-                                    color: Colors.white.withValues(alpha: .88),
-                                    width: 1.5,
+                        child: Semantics(
+                          label: 'Film framing guide',
+                          child: SizedBox(
+                            width: guide.width,
+                            height: guide.height,
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    border: Border.all(
+                                      color:
+                                          Colors.white.withValues(alpha: .88),
+                                      width: 1.5,
+                                    ),
+                                  ),
+                                  child: _CameraReferencePreviewSurface(
+                                    livePreview: widget.session.buildPreview(),
+                                    frozenStill: _frozenStill,
+                                    referenceImage: _referenceImage,
+                                    referenceFrame:
+                                        widget.referenceContext?.initialFrame,
+                                    referenceEnabled: _referenceEnabled,
+                                    referenceTemporarilyHidden:
+                                        _holdReferenceHidden,
+                                    referenceOpacity: _referenceOpacity,
+                                    referenceFit: _referenceFit,
+                                    referenceFlipped: _referenceFlipped,
+                                    referenceTransform: _referenceTransform,
+                                    sharedFrozenTransform: _frozenTransform,
+                                    frozen: frozen,
+                                    onScaleStart: _onFrozenScaleStart,
+                                    onScaleUpdate: _onFrozenScaleUpdate,
+                                    onHoldStart: () {
+                                      if (_referenceEnabled) {
+                                        setState(
+                                            () => _holdReferenceHidden = true);
+                                      }
+                                    },
+                                    onHoldEnd: () {
+                                      if (_holdReferenceHidden) {
+                                        setState(
+                                            () => _holdReferenceHidden = false);
+                                      }
+                                    },
                                   ),
                                 ),
-                                child: _CameraReferencePreviewSurface(
-                                  livePreview: widget.session.buildPreview(),
-                                  frozenStill: _frozenStill,
-                                  referenceImage: _referenceImage,
-                                  referenceFrame:
-                                      widget.referenceContext?.initialFrame,
-                                  referenceEnabled: _referenceEnabled,
-                                  referenceTemporarilyHidden:
-                                      _holdReferenceHidden,
-                                  referenceOpacity: _referenceOpacity,
-                                  referenceFit: _referenceFit,
-                                  referenceFlipped: _referenceFlipped,
-                                  referenceTransform: _referenceTransform,
-                                  sharedFrozenTransform: _frozenTransform,
-                                  frozen: frozen,
-                                  onScaleStart: _onFrozenScaleStart,
-                                  onScaleUpdate: _onFrozenScaleUpdate,
-                                  onHoldStart: () {
-                                    if (_referenceEnabled) {
-                                      setState(
-                                          () => _holdReferenceHidden = true);
-                                    }
-                                  },
-                                  onHoldEnd: () {
-                                    if (_holdReferenceHidden) {
-                                      setState(
-                                          () => _holdReferenceHidden = false);
-                                    }
-                                  },
-                                ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -1510,20 +1541,36 @@ class _ViewfinderControls extends StatefulWidget {
 class _ViewfinderControlsState extends State<_ViewfinderControls> {
   static const double _lensExtent = 64;
   double? _lastCrossedFocal;
-  int _dragStartIndex = 0;
-  double _dragDistance = 0;
+  late final ScrollController _scrollController;
+  bool _centeringWheel = false;
+  int _wheelDragStartIndex = 0;
+  double _wheelDragDistance = 0;
 
   @override
   void initState() {
     super.initState();
     _lastCrossedFocal = widget.selectedFocalLength;
+    _scrollController = ScrollController()..addListener(_selectCenteredLens);
+    if (widget.preferencesReady) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _centerSelected());
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollController
+      ..removeListener(_selectCenteredLens)
+      ..dispose();
+    super.dispose();
   }
 
   @override
   void didUpdateWidget(covariant _ViewfinderControls oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.selectedFocalLength != widget.selectedFocalLength) {
+    if (oldWidget.selectedFocalLength != widget.selectedFocalLength ||
+        (!oldWidget.preferencesReady && widget.preferencesReady)) {
       _lastCrossedFocal = widget.selectedFocalLength;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _centerSelected());
     }
   }
 
@@ -1535,22 +1582,55 @@ class _ViewfinderControlsState extends State<_ViewfinderControls> {
     widget.onSelectLens(focal);
   }
 
-  void _startLensDrag() {
-    _dragStartIndex = widget.focalLengths.indexOf(widget.selectedFocalLength);
-    if (_dragStartIndex < 0) _dragStartIndex = 0;
-    _dragDistance = 0;
-  }
-
-  void _updateLensDrag(double deltaX, {required double visualLensExtent}) {
-    if (widget.focalLengths.isEmpty) return;
-    _dragDistance += deltaX;
-    // The rack may be scaled down on a narrow device. Use its rendered mark
-    // width rather than the unscaled layout width, so selection follows the
-    // finger at the point it visibly crosses a mark.
-    final index = (_dragStartIndex - _dragDistance / (visualLensExtent * .75))
+  void _selectCenteredLens() {
+    if (_centeringWheel ||
+        !_scrollController.hasClients ||
+        widget.focalLengths.isEmpty) {
+      return;
+    }
+    // Start the next selection slightly before the mark reaches dead centre.
+    // This preserves the immediate, reversed lens-wheel response while the
+    // scroll settles the selected number under the centre indicator.
+    final index = (_scrollController.offset / (_lensExtent * .5))
         .round()
         .clamp(0, widget.focalLengths.length - 1);
     _selectCrossedLens(index);
+  }
+
+  void _beginWheelDrag() {
+    _wheelDragStartIndex =
+        widget.focalLengths.indexOf(widget.selectedFocalLength);
+    if (_wheelDragStartIndex < 0) _wheelDragStartIndex = 0;
+    _wheelDragDistance = 0;
+  }
+
+  void _updateWheelDrag(double deltaX) {
+    if (widget.focalLengths.isEmpty) return;
+    _wheelDragDistance += deltaX;
+    final index =
+        (_wheelDragStartIndex - _wheelDragDistance / (_lensExtent * .75))
+            .round()
+            .clamp(0, widget.focalLengths.length - 1);
+    _selectCrossedLens(index);
+  }
+
+  void _centerSelected() {
+    if (!_scrollController.hasClients || widget.focalLengths.isEmpty) return;
+    var index = widget.focalLengths.indexOf(widget.selectedFocalLength);
+    if (index < 0) index = 0;
+    final target = (index * _lensExtent)
+        .clamp(0.0, _scrollController.position.maxScrollExtent);
+    if ((_scrollController.offset - target).abs() < 1) return;
+    _centeringWheel = true;
+    _scrollController.jumpTo(target);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _centeringWheel = false;
+    });
+  }
+
+  void _tapLens(double focalLength) {
+    widget.onSelectLens(focalLength);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _centerSelected());
   }
 
   @override
@@ -1565,38 +1645,49 @@ class _ViewfinderControlsState extends State<_ViewfinderControls> {
               Semantics(
                 label: 'Film focal length slider',
                 child: LayoutBuilder(
-                  builder: (context, constraints) {
-                    final visualLensExtent = math.min(
-                      _lensExtent,
-                      constraints.maxWidth / widget.focalLengths.length,
-                    );
-                    return Listener(
-                      key: const Key('film-lens-drag-surface'),
-                      behavior: HitTestBehavior.opaque,
-                      onPointerDown: (_) => _startLensDrag(),
-                      onPointerMove: (details) => _updateLensDrag(
-                        details.delta.dx,
-                        visualLensExtent: visualLensExtent,
-                      ),
-                      child: SizedBox(
-                        height: 44,
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              for (final focal in widget.focalLengths)
-                                _LensMark(
-                                  focalLength: focal,
-                                  selected: focal == widget.selectedFocalLength,
-                                  onTap: () => widget.onSelectLens(focal),
-                                ),
-                            ],
+                  builder: (context, constraints) => Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      Listener(
+                        key: const Key('film-lens-drag-surface'),
+                        behavior: HitTestBehavior.translucent,
+                        onPointerDown: (_) => _beginWheelDrag(),
+                        onPointerMove: (details) =>
+                            _updateWheelDrag(details.delta.dx),
+                        child: SizedBox(
+                          height: 44,
+                          child: ListView.builder(
+                            controller: _scrollController,
+                            scrollDirection: Axis.horizontal,
+                            physics: const BouncingScrollPhysics(),
+                            padding: EdgeInsets.symmetric(
+                              horizontal:
+                                  (constraints.maxWidth - _lensExtent) / 2,
+                            ),
+                            itemCount: widget.focalLengths.length,
+                            itemBuilder: (context, index) {
+                              final focal = widget.focalLengths[index];
+                              return _LensMark(
+                                focalLength: focal,
+                                selected: focal == widget.selectedFocalLength,
+                                onTap: () => _tapLens(focal),
+                              );
+                            },
                           ),
                         ),
                       ),
-                    );
-                  },
+                      IgnorePointer(
+                        child: Container(
+                          width: 2,
+                          height: 38,
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: .28),
+                            borderRadius: BorderRadius.circular(99),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ],
