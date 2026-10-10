@@ -340,9 +340,8 @@ class _MainScreenState extends State<MainScreen> {
       );
 }
 
-/// The home-level switch deliberately feels like navigation, rather than a
-/// Material segmented control: its two wide targets keep the hierarchy calm
-/// and leave the content as the visual focus.
+/// A deliberately quiet, full-width navigation rail. It keeps the library
+/// visible first; only the active label receives a small accent underline.
 class _HomeSectionTabs extends StatelessWidget {
   const _HomeSectionTabs({
     required this.showConcepts,
@@ -357,29 +356,26 @@ class _HomeSectionTabs extends StatelessWidget {
     final colors = context.appThemeColors;
 
     return Container(
-      height: 68,
+      height: 43,
       decoration: BoxDecoration(
         color: colors.surface,
         border: Border(
-          bottom: BorderSide(color: colors.border.withValues(alpha: .8)),
+          bottom: BorderSide(color: colors.border.withValues(alpha: .45)),
         ),
       ),
       child: Row(
         children: [
-          Expanded(
-            child: _HomeSectionTab(
-              label: 'FOLDERS',
-              selected: !showConcepts,
-              onTap: () => onChanged(false),
-            ),
+          const SizedBox(width: 16),
+          _HomeSectionTab(
+            label: 'FOLDERS',
+            selected: !showConcepts,
+            onTap: () => onChanged(false),
           ),
-          Container(width: 1, color: colors.border.withValues(alpha: .8)),
-          Expanded(
-            child: _HomeSectionTab(
-              label: 'CONCEPTS',
-              selected: showConcepts,
-              onTap: () => onChanged(true),
-            ),
+          const SizedBox(width: 26),
+          _HomeSectionTab(
+            label: 'CONCEPTS',
+            selected: showConcepts,
+            onTap: () => onChanged(true),
           ),
         ],
       ),
@@ -408,31 +404,41 @@ class _HomeSectionTab extends StatelessWidget {
       selected: selected,
       label: label,
       child: Material(
-        color: selected
-            ? colors.surfaceAlt.withValues(alpha: .76)
-            : colors.surface,
+        color: Colors.transparent,
         child: InkWell(
           onTap: onTap,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              Center(
-                child: Text(
-                  label,
-                  style: TextStyle(
-                    color: labelColor,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 4.4,
+          borderRadius: BorderRadius.circular(8),
+          child: Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 1),
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      color: labelColor,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 1.7,
+                    ),
                   ),
                 ),
-              ),
-              if (selected)
-                Align(
-                  alignment: Alignment.bottomCenter,
-                  child: Container(height: 3, color: colors.accent),
-                ),
-            ],
+                if (selected)
+                  Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Container(
+                      height: 2,
+                      margin: const EdgeInsets.symmetric(horizontal: 1),
+                      decoration: BoxDecoration(
+                        color: colors.accent,
+                        borderRadius: BorderRadius.circular(99),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
