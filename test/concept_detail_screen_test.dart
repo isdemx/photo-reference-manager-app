@@ -13,9 +13,53 @@ import 'package:photographers_reference_app/src/domain/repositories/tag_reposito
 import 'package:photographers_reference_app/src/presentation/bloc/photo_bloc.dart';
 import 'package:photographers_reference_app/src/presentation/bloc/tag_bloc.dart';
 import 'package:photographers_reference_app/src/presentation/screens/concept_detail_screen.dart';
+import 'package:photographers_reference_app/src/services/camera/camera_runtime.dart';
 import 'package:photographers_reference_app/src/domain/entities/tag.dart';
 
 void main() {
+  testWidgets(
+      'opening a Concept reference hands its exact camera context to the viewer',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('camera-context-photo', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'camera-context-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+    ));
+    CameraReferenceContext? captured;
+
+    await tester.pumpWidget(_app(
+      repository,
+      [photo],
+      concept,
+      cameraViewerBuilder: (_, __, context) {
+        captured = context;
+        return const SizedBox(key: Key('camera-context-viewer'));
+      },
+    ));
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const Key('concept-detail-scroll')),
+      const Offset(0, -700),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(
+      const Key('open-concept-reference-camera-context-reference'),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('camera-context-viewer')), findsOneWidget);
+    expect(captured, isNotNull);
+    expect(captured!.conceptId, concept.id);
+    expect(captured!.referenceId, 'camera-context-reference');
+    expect(captured!.photoId, photo.id);
+  });
+
   test('deleting a named tab only unassigns its references and retains To-dos',
       () async {
     final repository = InMemoryConceptRepository();
@@ -1049,6 +1093,11 @@ Widget _app(
   Concept concept, {
   Widget Function(Concept concept)? editorBuilder,
   Widget Function(List<Photo> photos, int initialIndex)? viewerBuilder,
+  Widget Function(
+    List<Photo> photos,
+    int initialIndex,
+    CameraReferenceContext context,
+  )? cameraViewerBuilder,
   Widget Function(Photo photo, Widget unavailable)? referenceImageBuilder,
   List<NavigatorObserver> navigatorObservers = const [],
 }) =>
@@ -1074,6 +1123,7 @@ Widget _app(
             concept: concept,
             editorBuilder: editorBuilder,
             viewerBuilder: viewerBuilder,
+            cameraViewerBuilder: cameraViewerBuilder,
             referenceImageBuilder: referenceImageBuilder,
           ),
         ),

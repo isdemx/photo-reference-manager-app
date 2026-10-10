@@ -1,6 +1,7 @@
 
 import UIKit
 import Flutter
+import AVFoundation
 
 @main
 @objc class AppDelegate: FlutterAppDelegate {
@@ -11,6 +12,17 @@ import Flutter
   ) -> Bool {
 
     let controller : FlutterViewController = window?.rootViewController as! FlutterViewController
+    let cameraCapabilitiesChannel = FlutterMethodChannel(
+      name: "refma/camera_capabilities",
+      binaryMessenger: controller.binaryMessenger
+    )
+    cameraCapabilitiesChannel.setMethodCallHandler { (call, result) in
+      guard call.method == "getModuleCalibrations" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      result(self.readCameraCalibrations())
+    }
     let tempDirChannel = FlutterMethodChannel(name: "my_app/temp_dir",
                                               binaryMessenger: controller.binaryMessenger)
     tempDirChannel.setMethodCallHandler({
@@ -130,5 +142,57 @@ import Flutter
 
     GeneratedPluginRegistrant.register(with: self)
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  /// Reads AVFoundation's field of view for each concrete capture device. The
+  /// camera plugin exposes these same `uniqueID` values to Dart, so a record
+  /// can never be accidentally applied to a different module.
+  private func readCameraCalibrations() -> [[String: Any]] {
+    let deviceTypes: [AVCaptureDevice.DeviceType] = [
+      .builtInWideAngleCamera,
+      .builtInTelephotoCamera,
+      .builtInUltraWideCamera,
+    ]
+    let discovery = AVCaptureDevice.DiscoverySession(
+      deviceTypes: deviceTypes,
+      mediaType: .video,
+      position: .unspecified
+    )
+    return discovery.devices.compactMap { device in
+      let horizontalDegrees = Double(device.activeFormat.videoFieldOfView)
+      guard horizontalDegrees > 0, horizontalDegrees < 180 else { return nil }
+      let dimensions = CMVideoFormatDescriptionGetDimensions(
+        device.activeFormat.formatDescription
+      )
+      guard dimensions.width > 0, dimensions.height > 0 else { return nil }
+      let horizontalRadians = horizontalDegrees * .pi / 180
+      let verticalRadians = 2 * atan(
+        tan(horizontalRadians / 2) * Double(dimensions.height) / Double(dimensions.width)
+      )
+      let verticalDegrees = verticalRadians * 180 / .pi
+      // Convert native measured horizontal FOV into a 36 mm-frame equivalent.
+      // This is a view-angle equivalence, not a hard-coded phone focal length.
+      let equivalent = 36 / (2 * tan(horizontalRadians / 2))
+      guard equivalent > 0, verticalDegrees > 0 else { return nil }
+      return [
+        "moduleName": device.uniqueID,
+        "deviceModel": deviceModelIdentifier(),
+        "source": "AVCaptureDevice.activeFormat.videoFieldOfView",
+        "horizontalDegrees": horizontalDegrees,
+        "verticalDegrees": verticalDegrees,
+        "minimumEquivalentFocalLengthMm": equivalent,
+        "maximumEquivalentFocalLengthMm": equivalent,
+      ]
+    }
+  }
+
+  private func deviceModelIdentifier() -> String {
+    var system = utsname()
+    uname(&system)
+    return withUnsafePointer(to: &system.machine) {
+      $0.withMemoryRebound(to: CChar.self, capacity: 1) {
+        String(cString: $0)
+      }
+    }
   }
 }

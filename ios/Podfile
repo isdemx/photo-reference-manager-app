@@ -43,6 +43,10 @@ post_install do |installer|
     # Указываем путь к Privacy Manifest
     target.build_configurations.each do |config|
       config.build_settings['PRIVACY_MANIFEST_PATHS'] = '${PODS_ROOT}/../privacy/PrivacyInfo.xcprivacy'
+      # permission_handler compiles all permission strategies out by default.
+      # Refma's Concept viewfinder is the only native permission we request.
+      config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] ||= ['$(inherited)']
+      config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] |= ['PERMISSION_CAMERA=1']
     end
   end
 end

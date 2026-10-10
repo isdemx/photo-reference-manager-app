@@ -22,6 +22,8 @@ import 'package:photographers_reference_app/src/presentation/widgets/macos/macos
 import 'package:photographers_reference_app/src/presentation/screens/main_screen.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/settings_dialog.dart';
 import 'package:photographers_reference_app/src/presentation/screens/upload_screen.dart';
+import 'package:photographers_reference_app/src/presentation/screens/camera_viewfinder_screen.dart';
+import 'package:photographers_reference_app/src/services/camera/camera_runtime.dart';
 import 'package:photographers_reference_app/src/services/navigation_history_service.dart';
 import 'package:photographers_reference_app/src/services/window_service.dart';
 import 'package:photographers_reference_app/src/utils/date_format.dart';
@@ -46,14 +48,29 @@ class BackspaceIntent extends Intent {}
 
 class ToggleViewerChromeIntent extends Intent {}
 
+/// A camera entry belongs to a Concept reference, never to a generic group
+/// viewer. Kept pure so this access boundary stays regression-testable without
+/// bringing the viewer's editing providers into the test harness.
+bool canOpenConceptCamera({
+  required bool isMobile,
+  required CameraReferenceContext? referenceContext,
+  required Photo photo,
+}) =>
+    isMobile && referenceContext?.photoId == photo.id;
+
 class PhotoViewerScreen extends StatefulWidget {
   final List<Photo> photos;
   final int initialIndex;
+
+  /// Present only when this viewer was opened from a Concept reference. The
+  /// shared viewer otherwise remains unchanged and never advertises a camera.
+  final CameraReferenceContext? cameraReferenceContext;
 
   const PhotoViewerScreen({
     Key? key,
     required this.photos,
     required this.initialIndex,
+    this.cameraReferenceContext,
   }) : super(key: key);
 
   @override
@@ -95,6 +112,23 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
 
   int _nonce(Photo p) => _reloadNonce[p.id] ?? 0;
   bool get _isDesktop => isDesktopPlatform;
+
+  bool _canOpenConceptCamera(Photo photo) => canOpenConceptCamera(
+        isMobile: isMobilePlatform,
+        referenceContext: widget.cameraReferenceContext,
+        photo: photo,
+      );
+
+  void _openConceptCamera() {
+    final referenceContext = widget.cameraReferenceContext;
+    if (referenceContext == null) return;
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) =>
+            CameraViewfinderScreen(referenceContext: referenceContext),
+      ),
+    );
+  }
 
   void _bumpNonce(Photo p) {
     _reloadNonce[p.id] = (_reloadNonce[p.id] ?? 0) + 1;
@@ -931,6 +965,14 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                             IconButton(
                               icon: const Icon(Iconsax.arrange_circle),
                               onPressed: _flipPhoto,
+                            ),
+                          if (currentPhoto.mediaType == 'image' &&
+                              _canOpenConceptCamera(currentPhoto))
+                            IconButton(
+                              key: const Key('open-concept-camera'),
+                              tooltip: 'Open Concept camera',
+                              icon: const Icon(Icons.camera_alt_outlined),
+                              onPressed: _openConceptCamera,
                             ),
                         ],
                       ))

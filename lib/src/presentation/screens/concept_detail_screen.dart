@@ -11,12 +11,15 @@ import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 import 'package:photographers_reference_app/src/domain/repositories/concept_repository.dart';
 import 'package:photographers_reference_app/src/presentation/bloc/photo_bloc.dart';
 import 'package:photographers_reference_app/src/presentation/screens/concept_canvas_screen.dart';
+import 'package:photographers_reference_app/src/presentation/screens/camera_viewfinder_screen.dart';
 import 'package:photographers_reference_app/src/presentation/screens/photo_viewer_screen.dart';
+import 'package:photographers_reference_app/src/services/camera/camera_runtime.dart';
 import 'package:photographers_reference_app/src/presentation/theme/app_theme.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/concept_cover_image.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/photo_view_overlay.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/shoot_memo.dart';
 import 'package:photographers_reference_app/src/utils/photo_path_helper.dart';
+import 'package:photographers_reference_app/src/utils/platform_utils.dart';
 import 'package:uuid/uuid.dart';
 
 /// The read-first Concept surface.
@@ -29,6 +32,7 @@ class ConceptDetailScreen extends StatefulWidget {
     required this.concept,
     this.editorBuilder,
     this.viewerBuilder,
+    this.cameraViewerBuilder,
     this.referenceImageBuilder,
   });
 
@@ -42,6 +46,14 @@ class ConceptDetailScreen extends StatefulWidget {
   /// Test seam for asserting the exact viewer payload. Production deliberately
   /// leaves this null and always uses the shared [PhotoViewerScreen].
   final Widget Function(List<Photo> photos, int initialIndex)? viewerBuilder;
+
+  /// Test seam for the Concept-only camera handoff. Production leaves this
+  /// null and passes [CameraReferenceContext] to [PhotoViewerScreen].
+  final Widget Function(
+    List<Photo> photos,
+    int initialIndex,
+    CameraReferenceContext context,
+  )? cameraViewerBuilder;
 
   /// Test seam for a platform image decoder failure. Production leaves this
   /// null, so references use [Image.file] and its normal error builder.
@@ -315,14 +327,33 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
     });
   }
 
-  void _openViewer(List<Photo> photos, int index) {
+  void _openViewer(
+    List<Photo> photos,
+    int index,
+    ConceptReference reference,
+  ) {
     if (photos.isEmpty) return;
-    // Keep viewer behavior identical to groups. Concept-specific camera entry
-    // intentionally lands later with the mobile camera work (C12+).
+    final cameraContext = CameraReferenceContext(
+      conceptId: _concept.id,
+      referenceId: reference.id,
+      photoId: photos[index].id,
+    );
     showPhotoViewerOverlay(
       context,
       widget.viewerBuilder?.call(photos, index) ??
-          PhotoViewerScreen(photos: photos, initialIndex: index),
+          widget.cameraViewerBuilder?.call(photos, index, cameraContext) ??
+          PhotoViewerScreen(
+            photos: photos,
+            initialIndex: index,
+            cameraReferenceContext: cameraContext,
+          ),
+    );
+  }
+
+  void _openCameraWithoutReference() {
+    if (!isMobilePlatform) return;
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(builder: (_) => const CameraViewfinderScreen()),
     );
   }
 
@@ -436,6 +467,7 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
                 onMoveReferenceToTarget: _moveReferenceToTarget,
                 onOpenReframe: _openReframe,
                 onOpenCanvas: _openCanvas,
+                onOpenCamera: _openCameraWithoutReference,
                 tabScrollController: _tabScrollController,
                 tabStripKey: _tabStripKey,
                 onMoveDragUpdate: _autoScrollTabsForDrag,
@@ -486,6 +518,7 @@ class _ConceptScrollView extends StatelessWidget {
     required this.onMoveReferenceToTarget,
     required this.onOpenReframe,
     required this.onOpenCanvas,
+    required this.onOpenCamera,
     required this.tabScrollController,
     required this.tabStripKey,
     required this.onMoveDragUpdate,
@@ -498,7 +531,11 @@ class _ConceptScrollView extends StatelessWidget {
   final String activeTabKey;
   final bool showCompletedTodos;
   final List<_ConceptReferenceEntry> entries;
-  final void Function(List<Photo> photos, int index) onOpenPhoto;
+  final void Function(
+    List<Photo> photos,
+    int index,
+    ConceptReference reference,
+  ) onOpenPhoto;
   final VoidCallback? onEdit;
   final Future<void> Function(ConceptReference reference) onRemoveReference;
   final Future<void> Function(ConceptReference reference) onReplaceReference;
@@ -518,6 +555,7 @@ class _ConceptScrollView extends StatelessWidget {
   final Future<void> Function(ConceptReference reference, Photo photo)
       onOpenReframe;
   final ValueChanged<String> onOpenCanvas;
+  final VoidCallback onOpenCamera;
   final ScrollController tabScrollController;
   final GlobalKey tabStripKey;
   final ValueChanged<Offset> onMoveDragUpdate;
@@ -556,6 +594,13 @@ class _ConceptScrollView extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
           ),
           actions: [
+            if (isMobilePlatform)
+              IconButton(
+                key: const Key('open-temporary-concept-camera'),
+                tooltip: 'Open camera',
+                onPressed: onOpenCamera,
+                icon: const Icon(Icons.camera_alt_outlined),
+              ),
             _HeaderModeButton(
               buttonKey: const Key('concept-move-mode'),
               label: 'Move',
@@ -651,6 +696,7 @@ class _ConceptScrollView extends StatelessWidget {
                             visiblePhotos.indexWhere(
                               (candidate) => candidate.id == photo!.id,
                             ),
+                            entry.reference,
                           ),
                   // Image.file may fail after a source passed the filesystem
                   // check, so recovery callbacks must also reach errorBuilder.
