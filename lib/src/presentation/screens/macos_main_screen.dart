@@ -15,6 +15,7 @@ import 'package:photographers_reference_app/src/presentation/bloc/session_bloc.d
 import 'package:photographers_reference_app/src/presentation/helpers/categories_helpers.dart';
 import 'package:photographers_reference_app/src/presentation/helpers/folders_helpers.dart';
 import 'package:photographers_reference_app/src/presentation/screens/upload_screen.dart';
+import 'package:photographers_reference_app/src/presentation/screens/concepts_screen.dart';
 import 'package:photographers_reference_app/src/utils/photo_path_helper.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/macos/macos_ui.dart';
 import 'package:photographers_reference_app/src/services/navigation_history_service.dart';
@@ -91,6 +92,9 @@ class _MacosMainScreenState extends State<MacosMainScreen> {
         ),
         onAllPhotos: () => Navigator.pushNamed(context, '/all_photos'),
         onCollages: () => Navigator.pushNamed(context, '/my_collages'),
+        onConcepts: () => Navigator.of(context).push(
+          MaterialPageRoute(builder: (_) => const ConceptsScreen()),
+        ),
         onTags: () => Navigator.pushNamed(context, '/all_tags'),
         onSettings: widget.onOpenSettings,
         title: 'Main',
@@ -108,6 +112,9 @@ class _MacosMainScreenState extends State<MacosMainScreen> {
                         Navigator.pushNamed(context, '/all_photos'),
                     onCollages: () =>
                         Navigator.pushNamed(context, '/my_collages'),
+                    onConcepts: () => Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const ConceptsScreen()),
+                    ),
                     onTags: () => Navigator.pushNamed(context, '/all_tags'),
                   )
                 : const SizedBox.shrink(),

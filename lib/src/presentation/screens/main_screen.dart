@@ -16,6 +16,7 @@ import 'package:photographers_reference_app/src/presentation/screens/upload_scre
 import 'package:photographers_reference_app/src/presentation/widgets/category_widget.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/settings_dialog.dart';
 import 'package:photographers_reference_app/src/presentation/screens/macos_main_screen.dart';
+import 'package:photographers_reference_app/src/presentation/screens/concepts_screen.dart';
 import 'package:photographers_reference_app/src/presentation/theme/app_theme.dart';
 import 'package:photographers_reference_app/src/utils/platform_utils.dart';
 
@@ -23,7 +24,7 @@ class MainScreen extends StatefulWidget {
   const MainScreen({super.key});
 
   @override
-  _MainScreenState createState() => _MainScreenState();
+  State<MainScreen> createState() => _MainScreenState();
 }
 
 class _MainScreenState extends State<MainScreen> {
@@ -223,6 +224,15 @@ class _MainScreenState extends State<MainScreen> {
             tooltip: 'My collages',
             onPressed: () {
               Navigator.pushNamed(context, '/my_collages');
+            },
+          ),
+          IconButton(
+            icon: const Icon(Iconsax.lamp_on),
+            tooltip: 'Concepts',
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const ConceptsScreen()),
+              );
             },
           ),
           IconButton(

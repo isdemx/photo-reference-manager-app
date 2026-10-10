@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as path_package;
 
@@ -23,10 +24,12 @@ class PhotoPathHelper {
 
     if (!await _photosDir!.exists()) {
       await _photosDir!.create(recursive: true);
-      print('Создан каталог фотографий: ${_photosDir!.path}');
-    } else {
-      print('Каталог фотографий уже существует: ${_photosDir!.path}');
     }
+  }
+
+  @visibleForTesting
+  void setPhotosDirectoryForTesting(Directory? directory) {
+    _photosDir = directory;
   }
 
   /// Возвращает полный путь к файлу в каталоге photos по имени файла.
