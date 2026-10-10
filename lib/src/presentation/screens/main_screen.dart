@@ -302,7 +302,7 @@ class _MainScreenState extends State<MainScreen> {
               setState(() => _showConcepts = showConcepts);
             },
           ),
-          _buildAddCategoryButton(context),
+          if (!_showConcepts) _buildAddCategoryButton(context),
           Expanded(
             child: _showConcepts
                 ? const ConceptsScreen(embedded: true)
