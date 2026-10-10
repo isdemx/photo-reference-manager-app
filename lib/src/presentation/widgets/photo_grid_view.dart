@@ -28,6 +28,7 @@ import 'package:photographers_reference_app/src/presentation/widgets/collage_pho
 import 'package:photographers_reference_app/src/presentation/widgets/column_slider.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/desktop_context_menu.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/filter_panel.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/mobile_multi_select_bar.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/photo_thumbnail.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/photo_view_overlay.dart';
 import 'package:photographers_reference_app/src/presentation/theme/app_theme.dart';
@@ -1232,64 +1233,53 @@ class PhotoGridViewState extends State<PhotoGridView> {
           ),
         if (_isDesktop) _buildDesktopBottomBar(context),
         if (!_isDesktop && _isMultiSelect)
-          Align(
-            alignment: Alignment.bottomCenter,
-            child: Container(
-              color: Colors.black54,
-              padding: const EdgeInsets.symmetric(vertical: 20.0),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceAround,
-                children: [
-                  IconButton(
-                    icon: const Icon(Iconsax.eye, color: Colors.white),
-                    tooltip: 'View chosen media in Fullscreen',
-                    onPressed: _onSelectedViewPressed,
-                  ),
-                  IconButton(
-                    icon: const Icon(Iconsax.tag, color: Colors.white),
-                    tooltip: 'Add / remove tag for selected photos',
-                    onPressed: () => _tagsDialogFor(_selectedPhotos),
-                  ),
-                  AddToFolderWidget(
-                    photos: _selectedPhotos,
-                    onFolderAdded: () {
-                      CustomSnackBar.showSuccess(context, 'Applied');
-                      _turnMultiSelectModeOff();
-                    },
-                  ),
-                  IconButton(
-                    icon: const Icon(Iconsax.video_add, color: Colors.white),
-                    tooltip: 'Create video slideshow',
-                    onPressed: () => _onVideoGeneratorPressed(context),
-                  ),
-                  IconButton(
-                    icon: const Icon(Iconsax.grid_3, color: Colors.white),
-                    tooltip: 'Create free collage',
-                    onPressed: () => _onCollageGeneratorPressed(context),
-                  ),
-                  IconButton(
-                    icon: Icon(
-                      _isDesktop
-                          ? Icons.file_download_outlined
-                          : Iconsax.export,
-                      color: Colors.white,
-                    ),
-                    tooltip: _isDesktop
-                        ? 'Download chosen media'
-                        : 'Share chosen media',
-                    onPressed: () => _isDesktop
-                        ? _downloadPhotosToFolder(context, _selectedPhotos)
-                        : _sharePhotos(context, _selectedPhotos),
-                  ),
-                  IconButton(
-                    icon: const Icon(Iconsax.trash,
-                        color: Color.fromARGB(255, 255, 0, 0)),
-                    tooltip: 'Delete chosen media',
-                    onPressed: () => _onDeletePressed(context, _selectedPhotos),
-                  ),
-                ],
+          MobileMultiSelectBar(
+            actions: [
+              IconButton(
+                icon: const Icon(Iconsax.eye, color: Colors.white),
+                tooltip: 'View chosen media in Fullscreen',
+                onPressed: _onSelectedViewPressed,
               ),
-            ),
+              IconButton(
+                icon: const Icon(Iconsax.tag, color: Colors.white),
+                tooltip: 'Add / remove tag for selected photos',
+                onPressed: () => _tagsDialogFor(_selectedPhotos),
+              ),
+              AddToFolderWidget(
+                photos: _selectedPhotos,
+                onFolderAdded: () {
+                  CustomSnackBar.showSuccess(context, 'Applied');
+                  _turnMultiSelectModeOff();
+                },
+              ),
+              IconButton(
+                icon: const Icon(Iconsax.video_add, color: Colors.white),
+                tooltip: 'Create video slideshow',
+                onPressed: () => _onVideoGeneratorPressed(context),
+              ),
+              IconButton(
+                icon: const Icon(Iconsax.grid_3, color: Colors.white),
+                tooltip: 'Create free collage',
+                onPressed: () => _onCollageGeneratorPressed(context),
+              ),
+              IconButton(
+                icon: Icon(
+                  _isDesktop ? Icons.file_download_outlined : Iconsax.export,
+                  color: Colors.white,
+                ),
+                tooltip:
+                    _isDesktop ? 'Download chosen media' : 'Share chosen media',
+                onPressed: () => _isDesktop
+                    ? _downloadPhotosToFolder(context, _selectedPhotos)
+                    : _sharePhotos(context, _selectedPhotos),
+              ),
+              IconButton(
+                icon: const Icon(Iconsax.trash,
+                    color: Color.fromARGB(255, 255, 0, 0)),
+                tooltip: 'Delete chosen media',
+                onPressed: () => _onDeletePressed(context, _selectedPhotos),
+              ),
+            ],
           ),
         if (!_isDesktop && _showFilterPanel && widget.showFilter)
           Align(

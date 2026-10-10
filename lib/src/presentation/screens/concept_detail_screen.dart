@@ -6,6 +6,7 @@ import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
+import 'package:iconsax/iconsax.dart';
 import 'package:intl/intl.dart';
 import 'package:photographers_reference_app/src/domain/entities/concept.dart';
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
@@ -17,6 +18,7 @@ import 'package:photographers_reference_app/src/presentation/screens/photo_viewe
 import 'package:photographers_reference_app/src/services/camera/camera_runtime.dart';
 import 'package:photographers_reference_app/src/presentation/theme/app_theme.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/concept_cover_image.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/mobile_multi_select_bar.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/photo_view_overlay.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/shoot_memo.dart';
 import 'package:photographers_reference_app/src/utils/photo_path_helper.dart';
@@ -72,6 +74,7 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
   bool _showCompletedTodos = false;
   _ConceptInteractionMode _interactionMode = _ConceptInteractionMode.select;
   final Set<String> _selectedReferenceIds = <String>{};
+  final Map<String, ConceptTodo> _todoOverrides = <String, ConceptTodo>{};
   final Map<String, NormalizedFrame> _reframeDrafts =
       <String, NormalizedFrame>{};
   String? _activeReframeReferenceId;
@@ -166,7 +169,9 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
         ],
       ),
     );
-    controller.dispose();
+    // The route can still be unwinding for a frame after Cancel. Let Flutter
+    // release the TextField controller with the dialog subtree; disposing it
+    // synchronously here caused an inherited-widget assertion on iOS.
     final trimmed = result?.trim();
     return trimmed == null || trimmed.isEmpty ? null : trimmed;
   }
@@ -211,23 +216,14 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
       isDone: !todo.isDone,
       completedAt: !todo.isDone ? DateTime.now() : null,
     );
-    // Keep the gallery in place while the write is in flight. Replacing the
-    // Future here used to show the loading state again and made a small
-    // checkbox tap look like a full page reload.
-    setState(() {
-      _detail = _detail.then((detail) => _ConceptDetailData(
-            references: detail.references,
-            tabs: detail.tabs,
-            todos: detail.todos
-                .map((item) => item.id == updated.id ? updated : item)
-                .toList(growable: false),
-          ));
-    });
+    // Never replace the Future for a checkbox: FutureBuilder would briefly
+    // return to its loading state and make a tiny interaction jump the page.
+    setState(() => _todoOverrides[updated.id] = updated);
     try {
       await _repository!.updateTodo(updated);
     } catch (_) {
       if (!mounted) return;
-      setState(() => _detail = _load(_repository!));
+      setState(() => _todoOverrides.remove(updated.id));
     }
   }
 
@@ -257,6 +253,10 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
   }
 
   void _setInteractionMode(_ConceptInteractionMode mode) {
+    final activeReframe = _activeReframeReferenceId;
+    if (activeReframe != null && mode != _ConceptInteractionMode.reframe) {
+      unawaited(_commitReframe(activeReframe));
+    }
     setState(() {
       // A second tap on the active mode turns it off. Select is the neutral
       // state and deliberately remains the same long-press behaviour as a
@@ -507,7 +507,16 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
             body: Center(child: Text('Could not load this Concept.')),
           );
         }
-        final detail = snapshot.data!;
+        final stored = snapshot.data!;
+        final detail = _todoOverrides.isEmpty
+            ? stored
+            : _ConceptDetailData(
+                references: stored.references,
+                tabs: stored.tabs,
+                todos: stored.todos
+                    .map((todo) => _todoOverrides[todo.id] ?? todo)
+                    .toList(growable: false),
+              );
         return BlocBuilder<PhotoBloc, PhotoState>(
           builder: (context, photoState) {
             final allPhotos =
@@ -557,9 +566,8 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
                     Positioned(
                       left: 16,
                       right: 16,
-                      bottom: 16,
-                      child: _ConceptSelectionPopover(
-                        count: _selectedReferenceIds.length,
+                      bottom: 0,
+                      child: _ConceptSelectionActions(
                         onClear: _clearSelection,
                         onAddToTodo: _addSelectedToTodo,
                       ),
@@ -677,7 +685,7 @@ class _ConceptScrollView extends StatelessWidget {
         .map((entry) => entry.photo!)
         .toList(growable: false);
     final completedCount = detail.todos.where((todo) => todo.isDone).length;
-    return CustomScrollView(
+    final content = CustomScrollView(
       key: const Key('concept-detail-scroll'),
       slivers: [
         SliverAppBar(
@@ -824,6 +832,11 @@ class _ConceptScrollView extends StatelessWidget {
                     onMove: onMoveReferenceToTarget,
                   ),
                   reframeActive: activeReframeReferenceId == entry.reference.id,
+                  anotherReframeActive: activeReframeReferenceId != null &&
+                      activeReframeReferenceId != entry.reference.id,
+                  onDismissAnotherReframe: activeReframeReferenceId == null
+                      ? null
+                      : () => onCommitReframe(activeReframeReferenceId!),
                   reframeFrame: reframeDrafts[entry.reference.id] ??
                       entry.reference.frame,
                   onBeginReframe: () => onBeginReframe(entry.reference),
@@ -837,6 +850,21 @@ class _ConceptScrollView extends StatelessWidget {
             ),
           ),
       ],
+    );
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: activeReframeReferenceId == null
+          ? null
+          : () => unawaited(onCommitReframe(activeReframeReferenceId!)),
+      child: Stack(
+        children: [
+          content,
+          if (activeReframeReferenceId != null)
+            const IgnorePointer(
+              child: ColoredBox(color: Color(0x24000000)),
+            ),
+        ],
+      ),
     );
   }
 
@@ -1168,6 +1196,8 @@ class _ReferenceCard extends StatefulWidget {
     required this.onSelect,
     required this.onMoveFallback,
     required this.reframeActive,
+    required this.anotherReframeActive,
+    required this.onDismissAnotherReframe,
     required this.reframeFrame,
     required this.onBeginReframe,
     required this.onUpdateReframe,
@@ -1192,6 +1222,8 @@ class _ReferenceCard extends StatefulWidget {
   final VoidCallback onSelect;
   final VoidCallback onMoveFallback;
   final bool reframeActive;
+  final bool anotherReframeActive;
+  final Future<void> Function()? onDismissAnotherReframe;
   final NormalizedFrame reframeFrame;
   final VoidCallback onBeginReframe;
   final ValueChanged<NormalizedFrame> onUpdateReframe;
@@ -1206,11 +1238,13 @@ class _ReferenceCardState extends State<_ReferenceCard> {
   late double _gestureStartScale;
   late double _gestureStartOffsetX;
   late double _gestureStartOffsetY;
+  late Offset _gestureStartFocal;
 
-  void _startReframeGesture() {
+  void _startReframeGesture(ScaleStartDetails details) {
     _gestureStartScale = widget.reframeFrame.scale;
     _gestureStartOffsetX = widget.reframeFrame.offsetX;
     _gestureStartOffsetY = widget.reframeFrame.offsetY;
+    _gestureStartFocal = details.focalPoint;
   }
 
   void _updateReframeGesture(ScaleUpdateDetails details, Size size) {
@@ -1220,12 +1254,14 @@ class _ReferenceCardState extends State<_ReferenceCard> {
       cropRight: widget.reframeFrame.cropRight,
       cropBottom: widget.reframeFrame.cropBottom,
       scale: (_gestureStartScale * details.scale).clamp(1.0, 4.0).toDouble(),
-      offsetX:
-          (_gestureStartOffsetX + details.focalPointDelta.dx / (size.width / 2))
-              .clamp(-1.0, 1.0)
-              .toDouble(),
+      offsetX: (_gestureStartOffsetX +
+              (details.focalPoint.dx - _gestureStartFocal.dx) /
+                  (size.width / 2))
+          .clamp(-1.0, 1.0)
+          .toDouble(),
       offsetY: (_gestureStartOffsetY +
-              details.focalPointDelta.dy / (size.height / 2))
+              (details.focalPoint.dy - _gestureStartFocal.dy) /
+                  (size.height / 2))
           .clamp(-1.0, 1.0)
           .toDouble(),
     ));
@@ -1242,10 +1278,13 @@ class _ReferenceCardState extends State<_ReferenceCard> {
     );
     final effectiveTap = widget.reframeActive
         ? () => unawaited(widget.onCommitReframe())
-        : widget.interactionMode == _ConceptInteractionMode.select &&
-                widget.selectionActive
-            ? widget.onSelect
-            : widget.onTap;
+        : widget.anotherReframeActive
+            ? () => unawaited(
+                widget.onDismissAnotherReframe?.call() ?? Future<void>.value())
+            : widget.interactionMode == _ConceptInteractionMode.select &&
+                    widget.selectionActive
+                ? widget.onSelect
+                : widget.onTap;
     final card = Semantics(
       button: widget.entry.isAvailable,
       label:
@@ -1273,7 +1312,7 @@ class _ReferenceCardState extends State<_ReferenceCard> {
                     ? () => widget.onUpdateReframe(NormalizedFrame.identity())
                     : null,
                 onScaleStart:
-                    widget.reframeActive ? (_) => _startReframeGesture() : null,
+                    widget.reframeActive ? _startReframeGesture : null,
                 onScaleUpdate: widget.reframeActive
                     ? (details) => _updateReframeGesture(
                           details,
@@ -1487,8 +1526,8 @@ class _FramedReferenceImage extends StatelessWidget {
           return ClipRect(
             child: Transform.translate(
               offset: Offset(
-                (frame.offsetX + cropCenterX) * constraints.maxWidth * .25,
-                (frame.offsetY + cropCenterY) * constraints.maxHeight * .25,
+                (frame.offsetX + cropCenterX) * constraints.maxWidth * .5,
+                (frame.offsetY + cropCenterY) * constraints.maxHeight * .5,
               ),
               child: Transform.scale(
                 key: const Key('concept-reference-frame-transform'),
@@ -1837,48 +1876,29 @@ class _HeaderModeButton extends StatelessWidget {
   }
 }
 
-/// Mirrors the compact bottom action treatment used by the gallery rather
-/// than moving selection controls into the content-first header.
-class _ConceptSelectionPopover extends StatelessWidget {
-  const _ConceptSelectionPopover({
-    required this.count,
+class _ConceptSelectionActions extends StatelessWidget {
+  const _ConceptSelectionActions({
     required this.onClear,
     required this.onAddToTodo,
   });
 
-  final int count;
   final VoidCallback onClear;
   final Future<void> Function() onAddToTodo;
 
   @override
-  Widget build(BuildContext context) => Material(
-        color: context.appThemeColors.surfaceAlt,
-        elevation: 10,
-        borderRadius: BorderRadius.circular(18),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          child: Row(
-            children: [
-              IconButton(
-                tooltip: 'Cancel selection',
-                onPressed: onClear,
-                icon: const Icon(Icons.close),
-              ),
-              Expanded(
-                child: Text(
-                  '$count selected',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-              ),
-              IconButton(
-                tooltip: 'Add selected to To-do',
-                onPressed: () => unawaited(onAddToTodo()),
-                icon: const Icon(Icons.checklist_outlined),
-              ),
-            ],
+  Widget build(BuildContext context) => MobileMultiSelectBar(
+        actions: [
+          IconButton(
+            tooltip: 'Cancel selection',
+            onPressed: onClear,
+            icon: const Icon(Iconsax.close_circle, color: Colors.white),
           ),
-        ),
+          IconButton(
+            tooltip: 'Add selected to To-do',
+            onPressed: () => unawaited(onAddToTodo()),
+            icon: const Icon(Iconsax.task_square, color: Colors.white),
+          ),
+        ],
       );
 }
 
