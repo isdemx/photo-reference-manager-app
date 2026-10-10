@@ -23,6 +23,14 @@ abstract class ConceptRepository {
   Future<void> markPhotoOrphaned(String photoId, DateTime orphanedAt);
   Future<void> replaceOrphanReferencePhoto(String referenceId, String photoId);
 
+  /// Replaces just one unavailable reference. This is intentionally distinct
+  /// from [markPhotoOrphaned], which records deletion of a shared source Photo
+  /// and therefore marks every link to that Photo unavailable.
+  Future<void> replaceUnavailableReferencePhoto(
+    String referenceId,
+    String photoId,
+  );
+
   Future<void> saveTab(ConceptTab tab);
   Future<List<ConceptTab>> getTabs(String conceptId);
   Future<void> deleteTab(String tabId);

@@ -205,6 +205,30 @@ class InMemoryConceptRepository implements ConceptRepository {
   }
 
   @override
+  Future<void> replaceUnavailableReferencePhoto(
+    String referenceId,
+    String photoId,
+  ) async {
+    final reference = _requireReference(referenceId);
+    final duplicate = _references.values.any(
+      (candidate) =>
+          candidate.id != referenceId &&
+          candidate.conceptId == reference.conceptId &&
+          candidate.photoId == photoId,
+    );
+    if (duplicate) throw StateError('Photo is already linked to this Concept');
+    _references[referenceId] = ConceptReference(
+      id: reference.id,
+      conceptId: reference.conceptId,
+      photoId: photoId,
+      tabId: reference.tabId,
+      order: reference.order,
+      frame: reference.frame,
+      note: reference.note,
+    );
+  }
+
+  @override
   Future<void> saveTab(ConceptTab tab) async {
     _requireConcept(tab.conceptId);
     if (_tabs.containsKey(tab.id) &&

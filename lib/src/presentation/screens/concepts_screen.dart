@@ -10,11 +10,11 @@ import 'package:path_provider/path_provider.dart';
 import 'package:photographers_reference_app/src/domain/entities/concept.dart';
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 import 'package:photographers_reference_app/src/domain/repositories/concept_repository.dart';
-import 'package:photographers_reference_app/src/presentation/bloc/photo_bloc.dart';
+import 'package:photographers_reference_app/src/presentation/screens/concept_detail_screen.dart';
 import 'package:photographers_reference_app/src/presentation/theme/app_theme.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/concept_cover_image.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/shoot_memo.dart';
 import 'package:photographers_reference_app/src/storage/concept_storage_contract.dart';
-import 'package:photographers_reference_app/src/utils/photo_path_helper.dart';
 import 'package:photographers_reference_app/src/utils/platform_utils.dart';
 import 'package:uuid/uuid.dart';
 
@@ -54,6 +54,18 @@ class _ConceptsScreenState extends State<ConceptsScreen> {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => ConceptEditorScreen(concept: concept),
+      ),
+    );
+    if (mounted) _reload();
+  }
+
+  Future<void> _openConcept(Concept concept) async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => ConceptDetailScreen(
+          concept: concept,
+          editorBuilder: (concept) => ConceptEditorScreen(concept: concept),
+        ),
       ),
     );
     if (mounted) _reload();
@@ -100,7 +112,7 @@ class _ConceptsScreenState extends State<ConceptsScreen> {
                   itemCount: concepts.length,
                   itemBuilder: (context, index) => _ConceptCard(
                     concept: concepts[index],
-                    onTap: () => _openEditor(concepts[index]),
+                    onTap: () => _openConcept(concepts[index]),
                   ),
                 );
               }
@@ -110,7 +122,7 @@ class _ConceptsScreenState extends State<ConceptsScreen> {
                 separatorBuilder: (_, __) => const SizedBox(height: 12),
                 itemBuilder: (context, index) => _ConceptCard(
                   concept: concepts[index],
-                  onTap: () => _openEditor(concepts[index]),
+                  onTap: () => _openConcept(concepts[index]),
                 ),
               );
             },
@@ -184,7 +196,7 @@ class _ConceptCard extends StatelessWidget {
               child: ClipRRect(
                 borderRadius:
                     const BorderRadius.horizontal(left: Radius.circular(16)),
-                child: _ConceptCover(concept: concept),
+                child: ConceptCoverImage(concept: concept),
               ),
             ),
             Expanded(
@@ -516,7 +528,7 @@ class _ConceptEditorScreenState extends State<ConceptEditorScreen> {
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      _ConceptCover(concept: _concept),
+                      ConceptCoverImage(concept: _concept),
                       Positioned(
                         right: 10,
                         bottom: 10,
@@ -626,97 +638,6 @@ class _ConceptEditorScreenState extends State<ConceptEditorScreen> {
   }
 }
 
-class _ConceptCover extends StatelessWidget {
-  const _ConceptCover({required this.concept});
-
-  final Concept concept;
-
-  @override
-  Widget build(BuildContext context) {
-    final repository = context.read<ConceptRepository>();
-    return FutureBuilder<_CoverFile?>(
-      future:
-          _resolveCoverFile(repository, concept, _photosFromContext(context)),
-      builder: (context, snapshot) {
-        final cover = snapshot.data;
-        if (cover == null) return const _NeutralCover();
-        return Image.file(
-          File(cover.path),
-          fit: BoxFit.cover,
-          errorBuilder: (_, __, ___) => const _NeutralCover(),
-        );
-      },
-    );
-  }
-}
-
-List<Photo> _photosFromContext(BuildContext context) {
-  final state = context.watch<PhotoBloc>().state;
-  return state is PhotoLoaded ? state.photos : const <Photo>[];
-}
-
-class _CoverFile {
-  const _CoverFile(this.path);
-
-  final String path;
-}
-
-Future<_CoverFile?> _resolveCoverFile(
-  ConceptRepository repository,
-  Concept concept,
-  List<Photo> photos,
-) async {
-  final resolved = await repository.getResolvedCover(concept.id);
-  if (resolved.usesNeutralPlaceholder ||
-      resolved.source == null ||
-      resolved.sourceId == null) {
-    return null;
-  }
-  String? photoId;
-  switch (resolved.source!) {
-    case ConceptCoverSource.conceptReference:
-      final references = await repository.getReferences(concept.id);
-      final reference =
-          references.where((it) => it.id == resolved.sourceId).firstOrNull;
-      photoId = reference?.photoId;
-    case ConceptCoverSource.photo:
-      photoId = resolved.sourceId;
-    case ConceptCoverSource.managedMedia:
-      final assets = await repository.getManagedMediaAssets();
-      final asset =
-          assets.where((it) => it.id == resolved.sourceId).firstOrNull;
-      if (asset == null) return null;
-      final documents = await getApplicationDocumentsDirectory();
-      return _CoverFile(p.join(documents.path, asset.relativePath));
-  }
-  if (photoId == null) return null;
-  final photo = photos.where((it) => it.id == photoId).firstOrNull;
-  if (photo == null) return null;
-  final path = _resolvedPhotoPath(photo);
-  return _isPhotoAvailable(photo) ? _CoverFile(path) : null;
-}
-
-/// Stored photos keep only their filename, so every Concept cover path must be
-/// resolved through the application's photos directory rather than [Photo.path].
-String _resolvedPhotoPath(Photo photo) => photo.isStoredInApp
-    ? PhotoPathHelper().getFullPath(photo.fileName)
-    : photo.path;
-
-bool _isPhotoAvailable(Photo photo) =>
-    File(_resolvedPhotoPath(photo)).existsSync();
-
-class _NeutralCover extends StatelessWidget {
-  const _NeutralCover();
-
-  @override
-  Widget build(BuildContext context) => Container(
-        color: context.appThemeColors.surfaceAlt,
-        alignment: Alignment.center,
-        child: Icon(Icons.image_outlined,
-            size: 32, color: context.appThemeColors.subtle),
-      );
-}
-
 class _CoverPickerSheet extends StatelessWidget {
   const _CoverPickerSheet({
     required this.concept,
@@ -741,7 +662,7 @@ class _CoverPickerSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final repository = context.read<ConceptRepository>();
-    final photos = _photosFromContext(context);
+    final photos = conceptPhotosFromContext(context);
     return SafeArea(
       child: SizedBox(
         height: MediaQuery.sizeOf(context).height * 0.72,
@@ -836,7 +757,7 @@ class ConceptReferenceCoverChoice extends StatelessWidget {
 
   bool get _isAvailable {
     if (reference.isOrphaned || photo == null) return false;
-    return _isPhotoAvailable(photo!);
+    return isConceptPhotoAvailable(photo!);
   }
 
   @override
@@ -899,7 +820,7 @@ class GalleryCoverChoice extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final available = _isPhotoAvailable(photo);
+    final available = isConceptPhotoAvailable(photo);
     return ListTile(
       enabled: available,
       leading: Icon(
