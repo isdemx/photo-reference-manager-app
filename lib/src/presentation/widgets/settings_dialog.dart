@@ -11,6 +11,7 @@ import 'package:photographers_reference_app/src/presentation/widgets/rating_prom
 import 'package:photographers_reference_app/src/presentation/bloc/theme_cubit.dart';
 import 'package:photographers_reference_app/src/services/theme_settings_service.dart';
 import 'package:photographers_reference_app/src/presentation/theme/app_theme.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/shoot_memo.dart';
 
 import 'package:photographers_reference_app/backup.service.dart';
 
@@ -279,6 +280,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
                           ),
                         ),
                       ),
+                    ),
+                    Divider(color: dividerColor, height: 1),
+                    ShootMemoSettingsEntry(
+                      textColor: textPrimary,
+                      subtleColor: textSecondary,
                     ),
                     Divider(color: dividerColor, height: 1),
                     ListTile(

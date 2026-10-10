@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:photographers_reference_app/src/domain/entities/concept.dart';
 import 'package:photographers_reference_app/src/domain/repositories/concept_repository.dart';
 
@@ -17,6 +19,8 @@ class InMemoryConceptRepository implements ConceptRepository {
   final Set<String> _knownAvailablePhotoIds = <String>{};
   final Set<String> _unavailablePhotoIds = <String>{};
   ShootMemo _memo = ShootMemo(blocks: const <ShootMemoBlock>[]);
+  final StreamController<ShootMemo> _memoChanges =
+      StreamController<ShootMemo>.broadcast();
 
   @override
   Future<void> saveConcept(Concept concept) async {
@@ -331,6 +335,25 @@ class InMemoryConceptRepository implements ConceptRepository {
   Future<ShootMemo> getShootMemo() async => _memo;
 
   @override
+  Stream<ShootMemo> watchShootMemo() {
+    late StreamController<ShootMemo> controller;
+    StreamSubscription<ShootMemo>? changes;
+    controller = StreamController<ShootMemo>(
+      onListen: () {
+        // Subscribe before taking the snapshot. This avoids the short gap an
+        // async* `yield initial; yield* changes` has between its two yields.
+        changes = _memoChanges.stream.listen(
+          controller.add,
+          onError: controller.addError,
+        );
+        controller.add(_memo);
+      },
+      onCancel: () => changes?.cancel(),
+    );
+    return controller.stream;
+  }
+
+  @override
   Future<void> saveShootMemo(ShootMemo memo) async {
     for (final block in memo.blocks) {
       final source = block.imageSource;
@@ -360,6 +383,7 @@ class InMemoryConceptRepository implements ConceptRepository {
         .map((source) => source.sourceId)
         .toSet();
     _memo = memo;
+    _memoChanges.add(_memo);
     for (final assetId in previousAssetIds.difference(nextAssetIds)) {
       _assets.remove(assetId);
     }
@@ -406,6 +430,7 @@ class InMemoryConceptRepository implements ConceptRepository {
             source?.sourceId != assetId;
       }),
     );
+    _memoChanges.add(_memo);
   }
 
   Concept _requireConcept(String id) {

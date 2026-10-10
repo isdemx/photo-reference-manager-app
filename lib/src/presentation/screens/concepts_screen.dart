@@ -12,6 +12,7 @@ import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 import 'package:photographers_reference_app/src/domain/repositories/concept_repository.dart';
 import 'package:photographers_reference_app/src/presentation/bloc/photo_bloc.dart';
 import 'package:photographers_reference_app/src/presentation/theme/app_theme.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/shoot_memo.dart';
 import 'package:photographers_reference_app/src/storage/concept_storage_contract.dart';
 import 'package:photographers_reference_app/src/utils/photo_path_helper.dart';
 import 'package:photographers_reference_app/src/utils/platform_utils.dart';
@@ -586,6 +587,8 @@ class _ConceptEditorScreenState extends State<ConceptEditorScreen> {
                 alignLabelWithHint: true,
               ),
             ),
+            const SizedBox(height: 16),
+            const ShootMemoReaderCard(),
             const SizedBox(height: 22),
             Text('Details', style: Theme.of(context).textTheme.titleSmall),
             const SizedBox(height: 8),

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:hive/hive.dart';
@@ -26,6 +27,8 @@ class HiveConceptRepository
     required this.lifecycle,
     this.documentsDirectory,
     this.beforePhotoDeletionCompletion,
+    this.beforeManagedMediaDeletion,
+    this.beforeMemoAssetCleanupRecheck,
     this.photoExists,
   });
 
@@ -46,14 +49,25 @@ class HiveConceptRepository
   final Directory? documentsDirectory;
   final Future<void> Function(String photoId)? beforePhotoDeletionCompletion;
 
+  /// Test seam for filesystem failures. Production leaves this null; it also
+  /// makes the memo cleanup outbox behaviour independently testable.
+  final Future<void> Function(ManagedMediaAsset asset)?
+      beforeManagedMediaDeletion;
+
+  /// Test seam for a save racing with obsolete memo-media cleanup.
+  final Future<void> Function(String assetId)? beforeMemoAssetCleanupRecheck;
+
   /// A constant-time Gallery lookup supplied by app bootstrap. It avoids
   /// hydrating every Photo merely to resolve a manual Photo cover after restart.
   final bool Function(String photoId)? photoExists;
 
   final Set<String> _knownAvailablePhotoIds = <String>{};
   final Set<String> _unavailablePhotoIds = <String>{};
+  Future<void> _memoMutationTail = Future<void>.value();
   static const String _memoKey = 'global';
   static const String _photoDeletionIntentPrefix = 'photo_deletion_intent:';
+  static const String _memoAssetCleanupIntentPrefix =
+      'memo_asset_cleanup_intent:';
 
   @override
   Future<void> saveConcept(Concept concept) async {
@@ -291,6 +305,29 @@ class HiveConceptRepository
       await markPhotoOrphaned(photoId, timestamp);
       await lifecycle.delete(key);
     }
+
+    // Memo cleanup happens after the memo itself is durable. Failed cleanup is
+    // retained as an outbox entry and retried on the next bootstrap. Never
+    // delete an asset that a later memo save has referenced again.
+    final memoEntries = lifecycle.toMap().entries.where(
+          (entry) =>
+              entry.key is String &&
+              (entry.key as String).startsWith(_memoAssetCleanupIntentPrefix),
+        );
+    for (final entry in memoEntries) {
+      final key = entry.key as String;
+      final assetId = key.substring(_memoAssetCleanupIntentPrefix.length);
+      if (assetId.isEmpty) {
+        await lifecycle.delete(key);
+        continue;
+      }
+      try {
+        await _deleteMemoAssetIfStillUnreferenced(assetId);
+        await lifecycle.delete(key);
+      } catch (_) {
+        // Leave the intent for the next safe retry.
+      }
+    }
   }
 
   @override
@@ -461,30 +498,81 @@ class HiveConceptRepository
       memo.get(_memoKey) ?? ShootMemo(blocks: const <ShootMemoBlock>[]);
 
   @override
-  Future<void> saveShootMemo(ShootMemo value) async {
-    for (final block in value.blocks) {
-      final source = block.imageSource;
-      if (source == null) continue;
-      if (source.type == MemoImageSourceType.managedMedia) {
-        final asset = assets.get(source.sourceId);
-        if (asset == null ||
-            asset.owner != ManagedMediaOwner.shootMemo ||
-            asset.ownerId != ManagedMediaAsset.globalShootMemoOwnerId) {
-          throw ArgumentError(
-              'Memo image must reference an available memo asset');
+  Stream<ShootMemo> watchShootMemo() {
+    late StreamController<ShootMemo> controller;
+    StreamSubscription<BoxEvent>? changes;
+    final pending = <ShootMemo>[];
+    var initialDelivered = false;
+    String? lastFingerprint;
+
+    void emitIfChanged(ShootMemo value) {
+      final fingerprint = _memoFingerprint(value);
+      if (fingerprint == lastFingerprint || controller.isClosed) return;
+      lastFingerprint = fingerprint;
+      controller.add(value);
+    }
+
+    controller = StreamController<ShootMemo>(
+      onListen: () async {
+        // Attach first, then buffer events until the initial read is emitted.
+        // Thus a write concurrent with `getShootMemo()` can only result in
+        // initial→newer, never newer→stale initial; equal snapshots coalesce.
+        changes = memo.watch(key: _memoKey).listen(
+          (event) {
+            final value = event.value as ShootMemo? ??
+                ShootMemo(blocks: const <ShootMemoBlock>[]);
+            if (initialDelivered) {
+              emitIfChanged(value);
+            } else {
+              pending.add(value);
+            }
+          },
+          onError: controller.addError,
+        );
+        final initial = await getShootMemo();
+        if (controller.isClosed) return;
+        emitIfChanged(initial);
+        initialDelivered = true;
+        for (final value in pending) {
+          emitIfChanged(value);
         }
-      } else if (_unavailablePhotoIds.contains(source.sourceId)) {
-        throw ArgumentError('Memo image Photo is unavailable');
-      }
-    }
-    final old = await getShootMemo();
-    final previousAssetIds = _memoAssetIds(old);
-    final nextAssetIds = _memoAssetIds(value);
-    await memo.put(_memoKey, value);
-    for (final assetId in previousAssetIds.difference(nextAssetIds)) {
-      await deleteManagedMediaAsset(assetId);
-    }
+        pending.clear();
+      },
+      onCancel: () => changes?.cancel(),
+    );
+    return controller.stream;
   }
+
+  @override
+  Future<void> saveShootMemo(ShootMemo value) =>
+      _withMemoMutationLock(() async {
+        for (final block in value.blocks) {
+          final source = block.imageSource;
+          if (source == null) continue;
+          if (source.type == MemoImageSourceType.managedMedia) {
+            final asset = assets.get(source.sourceId);
+            if (asset == null ||
+                asset.owner != ManagedMediaOwner.shootMemo ||
+                asset.ownerId != ManagedMediaAsset.globalShootMemoOwnerId) {
+              throw ArgumentError(
+                  'Memo image must reference an available memo asset');
+            }
+          } else if (_unavailablePhotoIds.contains(source.sourceId)) {
+            throw ArgumentError('Memo image Photo is unavailable');
+          }
+        }
+        final old = await getShootMemo();
+        final previousAssetIds = _memoAssetIds(old);
+        final nextAssetIds = _memoAssetIds(value);
+        // This is the commit point. Anything after it is maintenance only and
+        // may not turn a durable memo save into a failed UI outcome.
+        await memo.put(_memoKey, value);
+        for (final assetId in previousAssetIds.difference(nextAssetIds)) {
+          // Cleanup runs after the commit. A later save may reuse this asset
+          // before cleanup gets the same serialized mutation guard.
+          unawaited(_scheduleAndTryMemoAssetCleanup(assetId));
+        }
+      });
 
   @override
   Future<void> saveManagedMediaAsset(ManagedMediaAsset asset) async {
@@ -515,6 +603,12 @@ class HiveConceptRepository
   Future<void> deleteManagedMediaAsset(String assetId) async {
     final asset = assets.get(assetId);
     if (asset == null) return;
+    if (asset.owner == ManagedMediaOwner.shootMemo &&
+        _memoAssetIds(await getShootMemo()).contains(assetId)) {
+      throw StateError(
+          'Cannot delete a managed asset referenced by Shoot memo');
+    }
+    await beforeManagedMediaDeletion?.call(asset);
     await assets.delete(assetId);
     if (asset.owner == ManagedMediaOwner.conceptCover) {
       final concept = concepts.get(asset.ownerId);
@@ -639,6 +733,63 @@ class HiveConceptRepository
       .where((source) => source.type == MemoImageSourceType.managedMedia)
       .map((source) => source.sourceId)
       .toSet();
+
+  Future<void> _scheduleAndTryMemoAssetCleanup(String assetId) async {
+    try {
+      await lifecycle.put(
+        '$_memoAssetCleanupIntentPrefix$assetId',
+        DateTime.now().millisecondsSinceEpoch,
+      );
+      await beforeMemoAssetCleanupRecheck?.call(assetId);
+      final removed = await _deleteMemoAssetIfStillUnreferenced(assetId);
+      if (!removed) {
+        await lifecycle.delete('$_memoAssetCleanupIntentPrefix$assetId');
+        return;
+      }
+      await lifecycle.delete('$_memoAssetCleanupIntentPrefix$assetId');
+    } catch (_) {
+      // The memo has already committed. Keep (or attempt to keep) an outbox
+      // item for startup retry, but never rethrow into the editor save path.
+      try {
+        if (!lifecycle.containsKey('$_memoAssetCleanupIntentPrefix$assetId')) {
+          await lifecycle.put(
+            '$_memoAssetCleanupIntentPrefix$assetId',
+            DateTime.now().millisecondsSinceEpoch,
+          );
+        }
+      } catch (_) {
+        // A broken lifecycle box cannot invalidate the committed memo.
+      }
+    }
+  }
+
+  /// The check and delete share the exact mutation guard used by
+  /// [saveShootMemo]. A later save therefore either writes before this check
+  /// (and keeps the asset), or waits until deletion is complete.
+  Future<bool> _deleteMemoAssetIfStillUnreferenced(String assetId) =>
+      _withMemoMutationLock(() async {
+        if (_memoAssetIds(await getShootMemo()).contains(assetId)) {
+          return false;
+        }
+        await deleteManagedMediaAsset(assetId);
+        return true;
+      });
+
+  Future<T> _withMemoMutationLock<T>(Future<T> Function() operation) {
+    final result = _memoMutationTail.then<T>((_) => operation());
+    _memoMutationTail = result.then<void>(
+      (_) {},
+      onError: (_, __) {},
+    );
+    return result;
+  }
+
+  static String _memoFingerprint(ShootMemo value) => value.blocks.map((block) {
+        final source = block.imageSource;
+        return '${block.id}\u0000${block.type.index}\u0000${block.bold}'
+            '\u0000${block.text}\u0000${source?.type.index}'
+            '\u0000${source?.sourceId}';
+      }).join('\u0001');
 
   Future<void> _deleteAssetFileIfUnreferenced(ManagedMediaAsset asset) async {
     final root = documentsDirectory;

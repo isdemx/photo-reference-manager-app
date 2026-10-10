@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -176,6 +177,167 @@ void main() {
         ).existsSync(),
         isFalse,
       );
+    });
+
+    test('memo save commits even when obsolete asset cleanup fails', () async {
+      final initial = _repository(documents);
+      final oldAsset = _asset(
+        id: 'memo-old',
+        owner: ManagedMediaOwner.shootMemo,
+        ownerId: ManagedMediaAsset.globalShootMemoOwnerId,
+        extension: 'jpg',
+      );
+      final retainedAsset = _asset(
+        id: 'memo-retained',
+        owner: ManagedMediaOwner.shootMemo,
+        ownerId: ManagedMediaAsset.globalShootMemoOwnerId,
+        extension: 'jpg',
+      );
+      await initial.saveManagedMediaAsset(oldAsset);
+      await initial.saveManagedMediaAsset(retainedAsset);
+      await _writeAsset(documents, oldAsset, 'old');
+      await _writeAsset(documents, retainedAsset, 'retained');
+      await initial.saveShootMemo(ShootMemo(blocks: <ShootMemoBlock>[
+        ShootMemoBlock.image(
+          id: 'old-block',
+          imageSource: MemoImageSource(
+            type: MemoImageSourceType.managedMedia,
+            sourceId: oldAsset.id,
+          ),
+        ),
+      ]));
+
+      final failing = _repository(
+        documents,
+        beforeManagedMediaDeletion: (asset) async {
+          if (asset.id == oldAsset.id) throw StateError('cleanup failed');
+        },
+      );
+      await failing.saveShootMemo(ShootMemo(blocks: <ShootMemoBlock>[
+        ShootMemoBlock.image(
+          id: 'retained-block',
+          imageSource: MemoImageSource(
+            type: MemoImageSourceType.managedMedia,
+            sourceId: retainedAsset.id,
+          ),
+        ),
+      ]));
+
+      final persisted = await failing.getShootMemo();
+      expect(persisted.blocks.single.imageSource?.sourceId, retainedAsset.id);
+      expect(
+        (await failing.getManagedMediaAssets()).map((asset) => asset.id),
+        containsAll(<String>[oldAsset.id, retainedAsset.id]),
+      );
+      final intentKey = 'memo_asset_cleanup_intent:${oldAsset.id}';
+      expect(
+        Hive.box<dynamic>(ConceptHiveBoxes.cameraPreferences)
+            .containsKey(intentKey),
+        isTrue,
+      );
+
+      final recovered = _repository(documents);
+      await recovered.reconcilePendingPhotoDeletionIntents(
+        photoExists: (_) => false,
+      );
+      expect(
+        (await recovered.getManagedMediaAssets()).map((asset) => asset.id),
+        isNot(contains(oldAsset.id)),
+      );
+      expect(
+        (await recovered.getManagedMediaAssets()).map((asset) => asset.id),
+        contains(retainedAsset.id),
+      );
+      expect(
+          (await recovered.getShootMemo()).blocks.single.imageSource?.sourceId,
+          retainedAsset.id);
+      expect(
+        Hive.box<dynamic>(ConceptHiveBoxes.cameraPreferences)
+            .containsKey(intentKey),
+        isFalse,
+      );
+    });
+
+    test('later memo save keeps an asset reused before old cleanup', () async {
+      final initial = _repository(documents);
+      final asset = _asset(
+        id: 'memo-race',
+        owner: ManagedMediaOwner.shootMemo,
+        ownerId: ManagedMediaAsset.globalShootMemoOwnerId,
+        extension: 'jpg',
+      );
+      await initial.saveManagedMediaAsset(asset);
+      await _writeAsset(documents, asset, 'must survive');
+      await initial.saveShootMemo(ShootMemo(blocks: <ShootMemoBlock>[
+        ShootMemoBlock.image(
+          id: 'initial-block',
+          imageSource: MemoImageSource(
+            type: MemoImageSourceType.managedMedia,
+            sourceId: asset.id,
+          ),
+        ),
+      ]));
+
+      final cleanupWaiting = Completer<void>();
+      final releaseCleanup = Completer<void>();
+      final repository = _repository(
+        documents,
+        beforeMemoAssetCleanupRecheck: (assetId) async {
+          if (assetId != asset.id) return;
+          cleanupWaiting.complete();
+          await releaseCleanup.future;
+        },
+      );
+      await repository
+          .saveShootMemo(ShootMemo(blocks: const <ShootMemoBlock>[]));
+      await cleanupWaiting.future;
+
+      await repository.saveShootMemo(ShootMemo(blocks: <ShootMemoBlock>[
+        ShootMemoBlock.image(
+          id: 'reused-block',
+          imageSource: MemoImageSource(
+            type: MemoImageSourceType.managedMedia,
+            sourceId: asset.id,
+          ),
+        ),
+      ]));
+      releaseCleanup.complete();
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(
+        (await repository.getShootMemo()).blocks.single.imageSource?.sourceId,
+        asset.id,
+      );
+      expect(
+        (await repository.getManagedMediaAssets()).map((item) => item.id),
+        contains(asset.id),
+      );
+      expect(
+        await File(p.join(documents.path, asset.relativePath)).readAsString(),
+        'must survive',
+      );
+    });
+
+    test('memo watcher never replays a stale or duplicate concurrent save',
+        () async {
+      final repository = _repository(documents);
+      await repository.saveShootMemo(_memoWithText('before'));
+      final received = <String>[];
+      final subscription = repository.watchShootMemo().listen(
+            (memo) => received.add(_memoText(memo)),
+          );
+      await repository.saveShootMemo(_memoWithText('after'));
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      await subscription.cancel();
+
+      expect(received, isNotEmpty);
+      expect(received.last, 'after');
+      expect(received.where((text) => text == 'after'), hasLength(1));
+      for (var index = 1; index < received.length; index += 1) {
+        expect(received[index], isNot(received[index - 1]));
+      }
     });
 
     test(
@@ -610,6 +772,8 @@ void main() {
 HiveConceptRepository _repository(
   Directory documents, {
   Future<void> Function(String photoId)? beforePhotoDeletionCompletion,
+  Future<void> Function(ManagedMediaAsset asset)? beforeManagedMediaDeletion,
+  Future<void> Function(String assetId)? beforeMemoAssetCleanupRecheck,
   bool Function(String photoId)? photoExists,
 }) =>
     HiveConceptRepository(
@@ -625,8 +789,18 @@ HiveConceptRepository _repository(
       lifecycle: Hive.box<dynamic>(ConceptHiveBoxes.cameraPreferences),
       documentsDirectory: documents,
       beforePhotoDeletionCompletion: beforePhotoDeletionCompletion,
+      beforeManagedMediaDeletion: beforeManagedMediaDeletion,
+      beforeMemoAssetCleanupRecheck: beforeMemoAssetCleanupRecheck,
       photoExists: photoExists,
     );
+
+ShootMemo _memoWithText(String text) => ShootMemo(
+      blocks: <ShootMemoBlock>[
+        ShootMemoBlock.paragraph(id: 'memo-$text', text: text),
+      ],
+    );
+
+String _memoText(ShootMemo memo) => memo.blocks.single.text;
 
 Concept _concept(String id) => Concept(
       id: id,

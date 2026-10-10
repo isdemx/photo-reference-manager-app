@@ -39,6 +39,12 @@ abstract class ConceptRepository {
   Future<void> removeCanvasInstance(String instanceId);
 
   Future<ShootMemo> getShootMemo();
+
+  /// Emits the current global memo immediately and after every durable edit.
+  ///
+  /// The memo appears in every Concept, so this keeps two open Concept views
+  /// in sync without making it a field of either Concept.
+  Stream<ShootMemo> watchShootMemo();
   Future<void> saveShootMemo(ShootMemo memo);
   Future<void> saveManagedMediaAsset(ManagedMediaAsset asset);
   Future<List<ManagedMediaAsset>> getManagedMediaAssets();
