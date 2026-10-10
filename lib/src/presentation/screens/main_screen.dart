@@ -296,20 +296,13 @@ class _MainScreenState extends State<MainScreen> {
   }) =>
       Column(
         children: [
-          _buildAddCategoryButton(context),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-            child: SegmentedButton<bool>(
-              segments: const [
-                ButtonSegment(value: false, label: Text('Folders')),
-                ButtonSegment(value: true, label: Text('Concepts')),
-              ],
-              selected: {_showConcepts},
-              showSelectedIcon: false,
-              onSelectionChanged: (value) =>
-                  setState(() => _showConcepts = value.first),
-            ),
+          _HomeSectionTabs(
+            showConcepts: _showConcepts,
+            onChanged: (showConcepts) {
+              setState(() => _showConcepts = showConcepts);
+            },
           ),
+          _buildAddCategoryButton(context),
           Expanded(
             child: _showConcepts
                 ? const ConceptsScreen(embedded: true)
@@ -345,4 +338,104 @@ class _MainScreenState extends State<MainScreen> {
           ),
         ],
       );
+}
+
+/// The home-level switch deliberately feels like navigation, rather than a
+/// Material segmented control: its two wide targets keep the hierarchy calm
+/// and leave the content as the visual focus.
+class _HomeSectionTabs extends StatelessWidget {
+  const _HomeSectionTabs({
+    required this.showConcepts,
+    required this.onChanged,
+  });
+
+  final bool showConcepts;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.appThemeColors;
+
+    return Container(
+      height: 68,
+      decoration: BoxDecoration(
+        color: colors.surface,
+        border: Border(
+          bottom: BorderSide(color: colors.border.withValues(alpha: .8)),
+        ),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: _HomeSectionTab(
+              label: 'FOLDERS',
+              selected: !showConcepts,
+              onTap: () => onChanged(false),
+            ),
+          ),
+          Container(width: 1, color: colors.border.withValues(alpha: .8)),
+          Expanded(
+            child: _HomeSectionTab(
+              label: 'CONCEPTS',
+              selected: showConcepts,
+              onTap: () => onChanged(true),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _HomeSectionTab extends StatelessWidget {
+  const _HomeSectionTab({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.appThemeColors;
+    final labelColor = selected ? colors.text : colors.subtle;
+
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: label,
+      child: Material(
+        color: selected
+            ? colors.surfaceAlt.withValues(alpha: .76)
+            : colors.surface,
+        child: InkWell(
+          onTap: onTap,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              Center(
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    color: labelColor,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 4.4,
+                  ),
+                ),
+              ),
+              if (selected)
+                Align(
+                  alignment: Alignment.bottomCenter,
+                  child: Container(height: 3, color: colors.accent),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
