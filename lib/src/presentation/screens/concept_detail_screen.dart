@@ -337,6 +337,16 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
       conceptId: _concept.id,
       referenceId: reference.id,
       photoId: photos[index].id,
+      sourcePath: _pathFor(photos[index]),
+      initialFrame: CameraReferenceFrame(
+        cropLeft: reference.frame.cropLeft,
+        cropTop: reference.frame.cropTop,
+        cropRight: reference.frame.cropRight,
+        cropBottom: reference.frame.cropBottom,
+        scale: reference.frame.scale,
+        offsetX: reference.frame.offsetX,
+        offsetY: reference.frame.offsetY,
+      ),
     );
     showPhotoViewerOverlay(
       context,

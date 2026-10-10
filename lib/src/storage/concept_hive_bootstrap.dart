@@ -28,8 +28,9 @@ void _register<T>(TypeAdapter<T> adapter) {
 }
 
 /// Opens every C03 box after the legacy app bootstrap has opened its own
-/// stable boxes. The camera preferences box remains dynamic until C12 provides
-/// its typed value; it contains only primitive preference maps meanwhile.
+/// stable boxes. Camera preferences intentionally use primitive maps in their
+/// own dynamic box: C13 can evolve user lens/format presets without coupling
+/// them to a Concept or changing legacy Photo/Folder/Collage storage.
 Future<void> openConceptHiveBoxes() async {
   await Hive.openBox<Concept>(ConceptHiveBoxes.concepts);
   await Hive.openBox<ConceptReference>(ConceptHiveBoxes.conceptReferences);

@@ -13,11 +13,43 @@ class CameraReferenceContext {
     required this.conceptId,
     required this.referenceId,
     required this.photoId,
+    this.sourcePath,
+    this.initialFrame,
   });
 
   final String conceptId;
   final String referenceId;
   final String photoId;
+
+  /// The source is carried as context rather than copied into a camera cache.
+  /// C14 resolves and draws it transiently; C13 never writes or transforms the
+  /// original Photo.
+  final String? sourcePath;
+
+  /// Presentation metadata captured from the Concept reference. It is kept
+  /// camera-domain shaped to avoid coupling the runtime layer to Hive/domain
+  /// objects and gives the overlay an exact starting composition in C14.
+  final CameraReferenceFrame? initialFrame;
+}
+
+class CameraReferenceFrame {
+  const CameraReferenceFrame({
+    required this.cropLeft,
+    required this.cropTop,
+    required this.cropRight,
+    required this.cropBottom,
+    required this.scale,
+    required this.offsetX,
+    required this.offsetY,
+  });
+
+  final double cropLeft;
+  final double cropTop;
+  final double cropRight;
+  final double cropBottom;
+  final double scale;
+  final double offsetX;
+  final double offsetY;
 }
 
 enum CameraAccessStatus {
@@ -67,9 +99,11 @@ class CameraFovCalibration {
   final double? horizontalDegrees;
   final double? verticalDegrees;
 
-  /// 35 mm full-frame-equivalent focal range that the native module can
-  /// produce. The upper bound includes the real controller zoom range once a
-  /// preview session is initialized.
+  /// Measured 35 mm full-frame-equivalent *optical module* range.
+  ///
+  /// Controller zoom is deliberately not folded into this range. A digital
+  /// crop can be useful, but it is not a second calibrated optical focal
+  /// length and C13 must not present it as one.
   final double? minimumEquivalentFocalLengthMm;
   final double? maximumEquivalentFocalLengthMm;
   final String? deviceModel;
@@ -83,8 +117,9 @@ class CameraFovCalibration {
       maximumEquivalentFocalLengthMm != null;
 
   /// C13 must only expose a film focal length when this physical module can
-  /// frame it. The lower bound prevents promising a view wider than hardware;
-  /// the upper bound is a zoomed approximation, not a second physical lens.
+  /// frame it using the calibrated optical module. The lower bound prevents
+  /// promising a view wider than hardware and the upper bound never expands
+  /// from digital preview zoom.
   bool supportsFilmFocalLength(double focalLengthMm) =>
       isCalibrated &&
       focalLengthMm >= minimumEquivalentFocalLengthMm! &&
@@ -97,19 +132,11 @@ class CameraFovCalibration {
     required double minimumZoom,
     required double maximumZoom,
   }) {
-    if (!isCalibrated || minimumZoom <= 0 || maximumZoom < minimumZoom) {
-      return this;
-    }
-    return CameraFovCalibration.calibrated(
-      horizontalDegrees: horizontalDegrees!,
-      verticalDegrees: verticalDegrees!,
-      minimumEquivalentFocalLengthMm:
-          minimumEquivalentFocalLengthMm! * minimumZoom,
-      maximumEquivalentFocalLengthMm:
-          maximumEquivalentFocalLengthMm! * maximumZoom,
-      deviceModel: deviceModel!,
-      source: source!,
-    );
+    // Kept as a compatibility seam for the C12 runtime construction path.
+    // Zoom capability remains on [CameraModuleCapabilities], where callers
+    // can label any later approximation explicitly instead of widening this
+    // measured calibration.
+    return this;
   }
 }
 
@@ -245,6 +272,14 @@ abstract class CameraPreviewSession {
   Future<void> dispose();
 }
 
+/// Optional capability exposed by camera sessions that can apply a calibrated
+/// C13 film-lens choice to the live preview. Keeping this separate preserves
+/// the small fake sessions used by lifecycle tests and makes an unavailable
+/// zoom implementation a graceful UI limitation rather than a fake FOV.
+abstract class CameraZoomPreviewSession implements CameraPreviewSession {
+  Future<void> setZoomLevel(double zoomLevel);
+}
+
 abstract class CameraRuntime {
   Future<CameraAccessStatus> requestAccess();
   Future<List<CameraModuleCapabilities>> discoverModules();
@@ -339,10 +374,7 @@ class CameraPluginRuntime implements CameraRuntime {
       final initialized = module.copyWith(
         minZoom: minimumZoom,
         maxZoom: maximumZoom,
-        fovCalibration: module.fovCalibration.withZoomRange(
-          minimumZoom: minimumZoom,
-          maximumZoom: maximumZoom,
-        ),
+        fovCalibration: module.fovCalibration,
       );
       return _PluginCameraPreviewSession(controller, initialized);
     } on CameraException catch (error) {
@@ -398,7 +430,7 @@ class CameraPluginRuntime implements CameraRuntime {
   }
 }
 
-class _PluginCameraPreviewSession implements CameraPreviewSession {
+class _PluginCameraPreviewSession implements CameraZoomPreviewSession {
   const _PluginCameraPreviewSession(this.controller, this.capabilities);
 
   final CameraController controller;
@@ -408,6 +440,10 @@ class _PluginCameraPreviewSession implements CameraPreviewSession {
 
   @override
   Widget buildPreview() => CameraPreview(controller);
+
+  @override
+  Future<void> setZoomLevel(double zoomLevel) =>
+      controller.setZoomLevel(zoomLevel);
 
   @override
   Future<void> dispose() => controller.dispose();

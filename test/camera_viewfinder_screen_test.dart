@@ -8,6 +8,7 @@ import 'package:photographers_reference_app/src/presentation/screens/camera_view
 import 'package:photographers_reference_app/src/presentation/screens/photo_viewer_screen.dart';
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 import 'package:photographers_reference_app/src/services/camera/camera_runtime.dart';
+import 'package:photographers_reference_app/src/services/camera/camera_viewfinder_controls.dart';
 
 void main() {
   final backModule = CameraModuleCapabilities(
@@ -47,10 +48,12 @@ void main() {
 
     final zoomed = calibration.withZoomRange(minimumZoom: 1, maximumZoom: 3);
     expect(zoomed.supportsFilmFocalLength(18), isFalse);
+    // Digital zoom stays a controller capability, not a fabricated optical
+    // calibration. A one-module 24 mm camera must not gain 35/50 mm marks.
     expect(zoomed.supportedFilmFocalLengths(<double>[18, 24, 35, 50, 85]),
-        <double>[24, 35, 50]);
+        <double>[24]);
     expect(zoomed.minimumEquivalentFocalLengthMm, 24);
-    expect(zoomed.maximumEquivalentFocalLengthMm, 72);
+    expect(zoomed.maximumEquivalentFocalLengthMm, 24);
   });
 
   testWidgets(
@@ -142,6 +145,86 @@ void main() {
     await tester.pumpAndSettle();
     expect(runtime.startCalls, 2);
     expect(find.byKey(const Key('fake-camera-preview')), findsOneWidget);
+  });
+
+  testWidgets('reapplies selected physical zoom to a replacement session',
+      (tester) async {
+    const calibration = CameraFovCalibration.calibrated(
+      horizontalDegrees: 70,
+      verticalDegrees: 50,
+      minimumEquivalentFocalLengthMm: 24,
+      maximumEquivalentFocalLengthMm: 50,
+      deviceModel: 'Test phone',
+      source: 'Native test data',
+    );
+    final runtime = _FakeRuntime(
+      modules: <CameraModuleCapabilities>[
+        backModule.copyWith(fovCalibration: calibration),
+      ],
+    );
+    final preferences = MemoryCameraViewfinderPreferencesStore(
+      const CameraViewfinderPreferences(
+        quickLenses: <double>[24, 50],
+        selectedLensMm: 50,
+      ),
+    );
+
+    await tester.pumpWidget(_host(runtime, preferences: preferences));
+    await tester.pumpAndSettle();
+    expect(runtime.sessions.single.zoomLevels, hasLength(1));
+    expect(runtime.sessions.single.zoomLevels.single, closeTo(50 / 24, .001));
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pumpAndSettle();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+
+    expect(runtime.sessions, hasLength(2));
+    expect(runtime.sessions.last.zoomLevels, hasLength(1));
+    expect(runtime.sessions.last.zoomLevels.single, closeTo(50 / 24, .001));
+  });
+
+  testWidgets('lens strip changes selection while a finger crosses a mark',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(320, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    const calibration = CameraFovCalibration.calibrated(
+      horizontalDegrees: 70,
+      verticalDegrees: 50,
+      minimumEquivalentFocalLengthMm: 24,
+      maximumEquivalentFocalLengthMm: 50,
+      deviceModel: 'Test phone',
+      source: 'Native test data',
+    );
+    final runtime = _FakeRuntime(
+      modules: <CameraModuleCapabilities>[
+        backModule.copyWith(fovCalibration: calibration),
+      ],
+    );
+    final preferences = MemoryCameraViewfinderPreferencesStore(
+      const CameraViewfinderPreferences(
+        quickLenses: <double>[24, 28, 35, 50],
+        selectedLensMm: 24,
+      ),
+    );
+
+    await tester.pumpWidget(_host(runtime, preferences: preferences));
+    await tester.pumpAndSettle();
+    final session = runtime.sessions.single;
+    expect(session.zoomLevels, <double>[1]);
+
+    final selector = find.byKey(const Key('film-lens-drag-surface'));
+    final gesture = await tester.startGesture(tester.getCenter(selector));
+    // A small move crosses exactly the first visible mark. The assertion is
+    // deliberately made before pointer-up so this cannot be a ScrollEnd snap.
+    await gesture.moveBy(const Offset(-30, 0));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // This assertion happens before gesture-up/ScrollEnd: C13 selects as the
+    // finger crosses a mark instead of deferring every state change to snap.
+    expect(session.zoomLevels.length, greaterThan(1));
+    expect(session.zoomLevels.last, closeTo(28 / 24, .001));
+    await gesture.up();
   });
 
   testWidgets('never opens a new session before delayed interruption teardown',
@@ -250,12 +333,85 @@ void main() {
         findsOneWidget);
     expect(runtime.accessCalls, 0);
   });
+
+  testWidgets('shows only calibrated film lenses and a real film window',
+      (tester) async {
+    const calibrated = CameraFovCalibration.calibrated(
+      horizontalDegrees: 70,
+      verticalDegrees: 50,
+      minimumEquivalentFocalLengthMm: 24,
+      maximumEquivalentFocalLengthMm: 85,
+      deviceModel: 'Test phone',
+      source: 'Native test data',
+    );
+    final runtime = _FakeRuntime(
+      modules: <CameraModuleCapabilities>[
+        backModule.copyWith(fovCalibration: calibrated),
+      ],
+    );
+
+    await tester.pumpWidget(_host(
+      runtime,
+      preferences: MemoryCameraViewfinderPreferencesStore(
+        const CameraViewfinderPreferences(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.text('24 mm'), findsOneWidget);
+    expect(find.text('35 mm'), findsOneWidget);
+    expect(find.text('50 mm'), findsOneWidget);
+    expect(find.text('85 mm'), findsNothing);
+    expect(find.text('16 mm'), findsNothing);
+    expect(find.bySemanticsLabel('Film framing guide'), findsOneWidget);
+  });
+
+  testWidgets('Concept handoff is indicated without inert overlay controls',
+      (tester) async {
+    const calibrated = CameraFovCalibration.calibrated(
+      horizontalDegrees: 70,
+      verticalDegrees: 50,
+      minimumEquivalentFocalLengthMm: 24,
+      maximumEquivalentFocalLengthMm: 85,
+      deviceModel: 'Test phone',
+      source: 'Native test data',
+    );
+    final runtime = _FakeRuntime(
+      modules: <CameraModuleCapabilities>[
+        backModule.copyWith(fovCalibration: calibrated),
+      ],
+    );
+
+    await tester.pumpWidget(MaterialApp(
+      home: CameraViewfinderScreen(
+        runtime: runtime,
+        mobilePlatformOverride: true,
+        preferencesStore: MemoryCameraViewfinderPreferencesStore(),
+        referenceContext: const CameraReferenceContext(
+          conceptId: 'concept-1',
+          referenceId: 'reference-1',
+          photoId: 'photo-1',
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(
+        find.bySemanticsLabel('Concept reference is attached'), findsOneWidget);
+    expect(find.text('Show reference'), findsNothing);
+    expect(find.text('Reference visibility 10%'), findsNothing);
+  });
 }
 
-Widget _host(_FakeRuntime runtime, {bool mobile = true}) => MaterialApp(
+Widget _host(
+  _FakeRuntime runtime, {
+  bool mobile = true,
+  CameraViewfinderPreferencesStore? preferences,
+}) =>
+    MaterialApp(
       home: CameraViewfinderScreen(
         runtime: runtime,
         mobilePlatformOverride: mobile,
+        preferencesStore: preferences,
       ),
     );
 
@@ -309,7 +465,7 @@ class _FakeRuntime implements CameraRuntime {
   }
 }
 
-class _FakeSession implements CameraPreviewSession {
+class _FakeSession implements CameraZoomPreviewSession {
   _FakeSession(this.capabilities, {this.disposalGate});
 
   @override
@@ -317,9 +473,15 @@ class _FakeSession implements CameraPreviewSession {
   final Completer<void>? disposalGate;
   bool disposed = false;
   bool disposeStarted = false;
+  final List<double> zoomLevels = <double>[];
 
   @override
   Widget buildPreview() => const SizedBox(key: Key('fake-camera-preview'));
+
+  @override
+  Future<void> setZoomLevel(double zoomLevel) async {
+    zoomLevels.add(zoomLevel);
+  }
 
   @override
   Future<void> dispose() async {

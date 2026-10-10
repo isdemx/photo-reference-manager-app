@@ -58,6 +58,9 @@ void main() {
     expect(captured!.conceptId, concept.id);
     expect(captured!.referenceId, 'camera-context-reference');
     expect(captured!.photoId, photo.id);
+    expect(captured!.sourcePath, '/dev/null');
+    expect(captured!.initialFrame, isNotNull);
+    expect(captured!.initialFrame!.scale, 1);
   });
 
   test('deleting a named tab only unassigns its references and retains To-dos',

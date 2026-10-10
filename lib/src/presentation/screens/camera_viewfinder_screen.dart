@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:photographers_reference_app/src/services/camera/camera_runtime.dart';
+import 'package:photographers_reference_app/src/services/camera/camera_viewfinder_controls.dart';
+import 'package:photographers_reference_app/src/services/camera/hive_camera_viewfinder_preferences.dart';
 import 'package:photographers_reference_app/src/utils/platform_utils.dart';
 
 /// Mobile-only, capability-first camera foundation.
@@ -17,6 +20,7 @@ class CameraViewfinderScreen extends StatefulWidget {
     super.key,
     this.referenceContext,
     this.runtime,
+    this.preferencesStore,
     this.mobilePlatformOverride,
   });
 
@@ -25,6 +29,10 @@ class CameraViewfinderScreen extends StatefulWidget {
   /// Injectable so platform error/lifecycle paths are testable without a real
   /// device camera.
   final CameraRuntime? runtime;
+
+  /// C13 persists film-format and lens-rack choices independently of any
+  /// Concept. Tests can supply a memory store without platform channels.
+  final CameraViewfinderPreferencesStore? preferencesStore;
 
   /// Widget-test seam. Production always uses [isMobilePlatform].
   final bool? mobilePlatformOverride;
@@ -205,6 +213,8 @@ class _CameraViewfinderScreenState extends State<CameraViewfinderScreen>
         modules: _modules,
         onSelectModule: (module) => _enqueueStart(preferredModule: module),
         referenceContext: widget.referenceContext,
+        preferencesStore: widget.preferencesStore ??
+            const HiveCameraViewfinderPreferencesStore(),
       );
     }
     return _CameraStatusScreen(
@@ -239,22 +249,218 @@ String _messageFor(CameraAccessStatus status) {
   }
 }
 
-class _LiveCameraViewfinder extends StatelessWidget {
+String _formatLens(double value) => value == value.roundToDouble()
+    ? value.toStringAsFixed(0)
+    : value.toStringAsFixed(1);
+
+class _LiveCameraViewfinder extends StatefulWidget {
   const _LiveCameraViewfinder({
     required this.session,
     required this.modules,
     required this.onSelectModule,
     required this.referenceContext,
+    required this.preferencesStore,
   });
 
   final CameraPreviewSession session;
   final List<CameraModuleCapabilities> modules;
   final ValueChanged<CameraModuleCapabilities> onSelectModule;
   final CameraReferenceContext? referenceContext;
+  final CameraViewfinderPreferencesStore preferencesStore;
+
+  @override
+  State<_LiveCameraViewfinder> createState() => _LiveCameraViewfinderState();
+}
+
+class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
+  late CameraViewfinderPreferences _preferences;
+  bool _preferencesReady = false;
+
+  CameraModuleCapabilities get _capability => widget.session.capabilities;
+
+  @override
+  void initState() {
+    super.initState();
+    _preferences = const CameraViewfinderPreferences();
+    _loadPreferences();
+  }
+
+  @override
+  void didUpdateWidget(covariant _LiveCameraViewfinder oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.session, widget.session)) {
+      _ensureReachableSelection();
+    }
+  }
+
+  Future<void> _loadPreferences() async {
+    try {
+      final loaded = await widget.preferencesStore.load();
+      if (!mounted) return;
+      setState(() {
+        _preferences = loaded;
+        _preferencesReady = true;
+      });
+      await _ensureReachableSelection();
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _preferencesReady = true);
+    }
+  }
+
+  List<double> get _selectableLenses => selectableFilmFocalLengths(
+        calibration: _capability.fovCalibration,
+        minimumZoom: _capability.minZoom,
+        maximumZoom: _capability.maxZoom,
+        preferred: _preferences.requestedLenses,
+      );
+
+  Future<void> _ensureReachableSelection() async {
+    if (!_preferencesReady) return;
+    final reachable = _selectableLenses;
+    if (reachable.isEmpty) return;
+    final selected = reachable.contains(_preferences.selectedLensMm)
+        ? _preferences.selectedLensMm
+        : nearestFilmFocalLength(reachable, _preferences.selectedLensMm);
+    if (selected == _preferences.selectedLensMm) {
+      await _applySelectedLens(selected);
+      return;
+    }
+    final next = _preferences.copyWith(selectedLensMm: selected);
+    if (mounted) setState(() => _preferences = next);
+    await widget.preferencesStore.save(next);
+    await _applySelectedLens(selected);
+  }
+
+  Future<void> _applySelectedLens(double focalLengthMm) async {
+    final zoom = zoomForFilmFocalLength(
+      calibration: _capability.fovCalibration,
+      focalLengthMm: focalLengthMm,
+      minimumZoom: _capability.minZoom,
+      maximumZoom: _capability.maxZoom,
+    );
+    final session = widget.session;
+    if (zoom != null && session is CameraZoomPreviewSession) {
+      try {
+        await session.setZoomLevel(zoom);
+      } catch (_) {
+        // The selected calibrated mark stays visible, but a plugin-specific
+        // zoom failure must never substitute an invented camera angle.
+      }
+    }
+  }
+
+  Future<void> _selectLens(double focalLengthMm, {bool haptic = true}) async {
+    if (!_selectableLenses.contains(focalLengthMm) ||
+        focalLengthMm == _preferences.selectedLensMm) {
+      return;
+    }
+    final next = _preferences.copyWith(selectedLensMm: focalLengthMm);
+    setState(() => _preferences = next);
+    if (haptic && !MediaQuery.disableAnimationsOf(context)) {
+      unawaited(HapticFeedback.selectionClick());
+    }
+    await _applySelectedLens(focalLengthMm);
+    try {
+      await widget.preferencesStore.save(next);
+    } catch (_) {
+      // Preference persistence is not allowed to interrupt a live preview.
+    }
+  }
+
+  Future<void> _changeFormat(FilmWindowFormat format) async {
+    final next = _preferences.copyWith(format: format);
+    setState(() => _preferences = next);
+    try {
+      await widget.preferencesStore.save(next);
+    } catch (_) {}
+  }
+
+  Future<void> _setCustomWindow(CameraFilmWindow window) async {
+    final next = _preferences.copyWith(
+      format: FilmWindowFormat.custom,
+      customWindow: window,
+    );
+    setState(() => _preferences = next);
+    try {
+      await widget.preferencesStore.save(next);
+    } catch (_) {}
+  }
+
+  Future<void> _addCustomLens() async {
+    final result = await _showAddLensDialog(context);
+    if (result == null) return;
+    final custom = <double>{..._preferences.customLenses, result}.toList()
+      ..sort();
+    final quick = <double>{..._preferences.quickLenses, result}.toList()
+      ..sort();
+    final next = _preferences.copyWith(
+      customLenses: custom,
+      quickLenses: quick,
+    );
+    setState(() => _preferences = next);
+    try {
+      await widget.preferencesStore.save(next);
+    } catch (_) {}
+    await _ensureReachableSelection();
+  }
+
+  Future<void> _manageLensRack() async {
+    final updated = await _showLensRackDialog(
+      context,
+      quickLenses: _preferences.quickLenses,
+      customLenses: _preferences.customLenses,
+    );
+    if (updated == null) return;
+    final next = _preferences.copyWith(quickLenses: updated);
+    setState(() => _preferences = next);
+    try {
+      await widget.preferencesStore.save(next);
+    } catch (_) {}
+    await _ensureReachableSelection();
+  }
+
+  void _openFormatPicker() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final format in FilmWindowFormat.values)
+              ListTile(
+                title: Text(format.label),
+                subtitle: format == FilmWindowFormat.custom
+                    ? Text(_preferences.customWindow?.label ??
+                        'Set a real film-gate width and height')
+                    : null,
+                trailing: _preferences.format == format
+                    ? const Icon(Icons.check)
+                    : null,
+                onTap: () async {
+                  if (format == FilmWindowFormat.custom) {
+                    final custom = await _showCustomWindowDialog(sheetContext,
+                        initial: _preferences.customWindow);
+                    if (custom == null) return;
+                    await _setCustomWindow(custom);
+                  } else {
+                    await _changeFormat(format);
+                  }
+                  if (sheetContext.mounted) Navigator.of(sheetContext).pop();
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final capability = session.capabilities;
+    final capability = _capability;
+    final aspectRatio = _preferences.format.aspectRatio(
+      customWindow: _preferences.customWindow,
+    );
     return Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
@@ -262,24 +468,39 @@ class _LiveCameraViewfinder extends StatelessWidget {
           children: [
             Positioned.fill(
                 child: ColoredBox(
-                    color: Colors.black, child: session.buildPreview())),
+                    color: Colors.black, child: widget.session.buildPreview())),
+            Positioned.fill(
+              child: IgnorePointer(
+                child: _FilmWindowGuide(aspectRatio: aspectRatio),
+              ),
+            ),
             Positioned(
               top: 0,
               left: 0,
               right: 0,
               child: _CameraTopBar(
                 module: capability,
-                hasReference: referenceContext != null,
+                hasReference: widget.referenceContext != null,
+                formatLabel: _preferences.format == FilmWindowFormat.custom
+                    ? _preferences.customWindow?.label ?? 'Custom'
+                    : _preferences.format.label,
+                onFormat: _openFormatPicker,
               ),
             ),
             Positioned(
               left: 16,
               right: 16,
-              bottom: 18,
-              child: _CapabilityCard(
+              bottom: 16,
+              child: _ViewfinderControls(
                 capability: capability,
-                modules: modules,
-                onSelectModule: onSelectModule,
+                modules: widget.modules,
+                onSelectModule: widget.onSelectModule,
+                preferencesReady: _preferencesReady,
+                focalLengths: _selectableLenses,
+                selectedFocalLength: _preferences.selectedLensMm,
+                onSelectLens: _selectLens,
+                onAddLens: _addCustomLens,
+                onManageLenses: _manageLensRack,
               ),
             ),
           ],
@@ -290,10 +511,17 @@ class _LiveCameraViewfinder extends StatelessWidget {
 }
 
 class _CameraTopBar extends StatelessWidget {
-  const _CameraTopBar({required this.module, required this.hasReference});
+  const _CameraTopBar({
+    required this.module,
+    required this.hasReference,
+    required this.formatLabel,
+    required this.onFormat,
+  });
 
   final CameraModuleCapabilities module;
   final bool hasReference;
+  final String formatLabel;
+  final VoidCallback onFormat;
 
   @override
   Widget build(BuildContext context) => Row(
@@ -305,10 +533,18 @@ class _CameraTopBar extends StatelessWidget {
             icon: const Icon(Icons.close),
           ),
           const Spacer(),
+          TextButton(
+            onPressed: onFormat,
+            style: TextButton.styleFrom(foregroundColor: Colors.white),
+            child: Text(formatLabel),
+          ),
           if (hasReference)
             Semantics(
               label: 'Concept reference is attached',
-              child: Icon(Icons.image_outlined, color: Colors.white),
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 10),
+                child: Icon(Icons.image_outlined, color: Colors.white),
+              ),
             ),
           const SizedBox(width: 12),
           Semantics(
@@ -320,16 +556,86 @@ class _CameraTopBar extends StatelessWidget {
       );
 }
 
-class _CapabilityCard extends StatelessWidget {
-  const _CapabilityCard({
+class _ViewfinderControls extends StatefulWidget {
+  const _ViewfinderControls({
     required this.capability,
     required this.modules,
     required this.onSelectModule,
+    required this.preferencesReady,
+    required this.focalLengths,
+    required this.selectedFocalLength,
+    required this.onSelectLens,
+    required this.onAddLens,
+    required this.onManageLenses,
   });
 
   final CameraModuleCapabilities capability;
   final List<CameraModuleCapabilities> modules;
   final ValueChanged<CameraModuleCapabilities> onSelectModule;
+  final bool preferencesReady;
+  final List<double> focalLengths;
+  final double selectedFocalLength;
+  final ValueChanged<double> onSelectLens;
+  final VoidCallback onAddLens;
+  final VoidCallback onManageLenses;
+
+  @override
+  State<_ViewfinderControls> createState() => _ViewfinderControlsState();
+}
+
+class _ViewfinderControlsState extends State<_ViewfinderControls> {
+  static const double _lensExtent = 64;
+  double? _lastCrossedFocal;
+  int _dragStartIndex = 0;
+  double _dragDistance = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastCrossedFocal = widget.selectedFocalLength;
+  }
+
+  @override
+  void didUpdateWidget(covariant _ViewfinderControls oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.selectedFocalLength != widget.selectedFocalLength) {
+      _lastCrossedFocal = widget.selectedFocalLength;
+    }
+  }
+
+  void _selectCrossedLens(int index) {
+    if (widget.focalLengths.isEmpty) return;
+    final focal = widget.focalLengths[index];
+    if (focal == _lastCrossedFocal) return;
+    _lastCrossedFocal = focal;
+    widget.onSelectLens(focal);
+  }
+
+  void _startLensDrag() {
+    _dragStartIndex = widget.focalLengths.indexOf(widget.selectedFocalLength);
+    if (_dragStartIndex < 0) _dragStartIndex = 0;
+    _dragDistance = 0;
+  }
+
+  void _updateLensDrag(double deltaX, {required double visualLensExtent}) {
+    if (widget.focalLengths.isEmpty) return;
+    _dragDistance += deltaX;
+    // The rack may be scaled down on a narrow device. Use its rendered mark
+    // width rather than the unscaled layout width, so selection follows the
+    // finger at the point it visibly crosses a mark.
+    final index = (_dragStartIndex - _dragDistance / visualLensExtent)
+        .round()
+        .clamp(0, widget.focalLengths.length - 1);
+    _selectCrossedLens(index);
+  }
+
+  void _stepLens(int delta) {
+    if (widget.focalLengths.isEmpty) return;
+    var index = widget.focalLengths.indexOf(widget.selectedFocalLength);
+    if (index < 0) index = 0;
+    _selectCrossedLens(
+        (index + delta).clamp(0, widget.focalLengths.length - 1));
+  }
 
   @override
   Widget build(BuildContext context) => Material(
@@ -341,48 +647,411 @@ class _CapabilityCard extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (modules.length > 1)
+              if (widget.modules.length > 1)
                 DropdownButtonHideUnderline(
                   child: DropdownButton<String>(
-                    value: capability.id,
+                    value: widget.capability.id,
                     isExpanded: true,
                     dropdownColor: Colors.grey.shade900,
                     iconEnabledColor: Colors.white,
                     style: const TextStyle(color: Colors.white),
-                    items: modules
+                    items: widget.modules
                         .map((module) => DropdownMenuItem<String>(
                               value: module.id,
                               child: Text(module.label),
                             ))
                         .toList(growable: false),
                     onChanged: (id) {
-                      if (id == null || id == capability.id) return;
-                      onSelectModule(
-                        modules.firstWhere((module) => module.id == id),
+                      if (id == null || id == widget.capability.id) return;
+                      widget.onSelectModule(
+                        widget.modules.firstWhere((module) => module.id == id),
                       );
                     },
                   ),
                 )
               else
-                Text(capability.label,
+                Text(widget.capability.label,
                     style: const TextStyle(
                         color: Colors.white, fontWeight: FontWeight.w600)),
               const SizedBox(height: 4),
               Text(
-                capability.fovCalibration.isCalibrated
+                widget.capability.fovCalibration.isCalibrated
                     ? 'Calibrated field of view'
                     : 'FOV is not calibrated for this module yet.',
                 style: const TextStyle(color: Colors.white70, fontSize: 12),
               ),
-              if (capability.minZoom != null && capability.maxZoom != null)
+              if (!widget.preferencesReady)
+                const Padding(
+                  padding: EdgeInsets.only(top: 8),
+                  // Deliberately static: preference I/O must not keep the
+                  // live camera render loop animating while the preview is
+                  // already usable (and remains deterministic in tests).
+                  child: Text(
+                    'Loading camera controls…',
+                    style: TextStyle(color: Colors.white54, fontSize: 12),
+                  ),
+                )
+              else if (widget.focalLengths.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.only(top: 8),
+                  child: Text(
+                    'Film lens controls are unavailable until this module is calibrated.',
+                    style: TextStyle(color: Colors.white70, fontSize: 12),
+                  ),
+                )
+              else ...[
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Semantics(
+                        label: 'Film lens selector',
+                        hint: 'Swipe to choose a calibrated film focal length',
+                        onIncrease: () => _stepLens(1),
+                        onDecrease: () => _stepLens(-1),
+                        child: LayoutBuilder(
+                          builder: (context, constraints) {
+                            final visualLensExtent = math.min(
+                              _lensExtent,
+                              constraints.maxWidth / widget.focalLengths.length,
+                            );
+                            return Listener(
+                              key: const Key('film-lens-drag-surface'),
+                              behavior: HitTestBehavior.opaque,
+                              onPointerDown: (_) => _startLensDrag(),
+                              onPointerMove: (details) => _updateLensDrag(
+                                details.delta.dx,
+                                visualLensExtent: visualLensExtent,
+                              ),
+                              child: SizedBox(
+                                height: 44,
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerLeft,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      for (final focal in widget.focalLengths)
+                                        _LensMark(
+                                          focalLength: focal,
+                                          selected: focal ==
+                                              widget.selectedFocalLength,
+                                          onTap: () =>
+                                              widget.onSelectLens(focal),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Edit lens rack',
+                      onPressed: widget.onManageLenses,
+                      color: Colors.white,
+                      icon: const Icon(Icons.tune),
+                    ),
+                    IconButton(
+                      tooltip: 'Add custom lens',
+                      onPressed: widget.onAddLens,
+                      color: Colors.white,
+                      icon: const Icon(Icons.add),
+                    ),
+                  ],
+                ),
+              ],
+              if (widget.capability.minZoom != null &&
+                  widget.capability.maxZoom != null)
                 Text(
-                  'Device zoom ${capability.minZoom!.toStringAsFixed(1)}–${capability.maxZoom!.toStringAsFixed(1)}×',
+                  'Device zoom ${widget.capability.minZoom!.toStringAsFixed(1)}–${widget.capability.maxZoom!.toStringAsFixed(1)}×',
                   style: const TextStyle(color: Colors.white54, fontSize: 11),
                 ),
             ],
           ),
         ),
       );
+}
+
+class _LensMark extends StatelessWidget {
+  const _LensMark({
+    required this.focalLength,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final double focalLength;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+        width: _ViewfinderControlsState._lensExtent,
+        child: Center(
+          child: Semantics(
+            button: true,
+            selected: selected,
+            label: '${_formatLens(focalLength)} millimetres',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(18),
+              onTap: onTap,
+              child: AnimatedContainer(
+                duration: MediaQuery.disableAnimationsOf(context)
+                    ? Duration.zero
+                    : const Duration(milliseconds: 120),
+                curve: Curves.easeOutCubic,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+                decoration: BoxDecoration(
+                  color: selected
+                      ? Colors.white
+                      : Colors.white.withValues(alpha: .12),
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Text(
+                  '${_formatLens(focalLength)} mm',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: selected ? Colors.black : Colors.white,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+}
+
+class _FilmWindowGuide extends StatelessWidget {
+  const _FilmWindowGuide({required this.aspectRatio});
+
+  final double aspectRatio;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+        builder: (context, constraints) {
+          final fitted = fittedFilmWindow(
+            availableWidth: constraints.maxWidth,
+            availableHeight: constraints.maxHeight,
+            aspectRatio: aspectRatio,
+          );
+          return Center(
+            child: Semantics(
+              label: 'Film framing guide',
+              child: Container(
+                width: fitted.width,
+                height: fitted.height,
+                decoration: BoxDecoration(
+                  border: Border.all(
+                    color: Colors.white.withValues(alpha: .72),
+                    width: 1.25,
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      );
+}
+
+Future<double?> _showAddLensDialog(BuildContext context) async {
+  final controller = TextEditingController();
+  String? error;
+  final result = await showDialog<double>(
+    context: context,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (_, setDialogState) => AlertDialog(
+        title: const Text('Add custom lens'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: InputDecoration(
+            labelText: 'Focal length (mm)',
+            errorText: error,
+          ),
+          onSubmitted: (_) {
+            final value = double.tryParse(controller.text.trim());
+            if (value == null || !value.isFinite || value <= 0) {
+              setDialogState(
+                  () => error = 'Enter a positive millimetre value.');
+              return;
+            }
+            Navigator.of(dialogContext).pop(value);
+          },
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () {
+              final value = double.tryParse(controller.text.trim());
+              if (value == null || !value.isFinite || value <= 0) {
+                setDialogState(
+                    () => error = 'Enter a positive millimetre value.');
+                return;
+              }
+              Navigator.of(dialogContext).pop(value);
+            },
+            child: const Text('Add'),
+          ),
+        ],
+      ),
+    ),
+  );
+  controller.dispose();
+  return result;
+}
+
+Future<List<double>?> _showLensRackDialog(
+  BuildContext context, {
+  required List<double> quickLenses,
+  required List<double> customLenses,
+}) async {
+  final available =
+      <double>{...standardFilmFocalLengths, ...customLenses}.toList()..sort();
+  final selected = <double>{...quickLenses};
+  return showDialog<List<double>>(
+    context: context,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (_, setDialogState) => AlertDialog(
+        title: const Text('Lens rack'),
+        content: SizedBox(
+          width: 320,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Choose the lenses shown in the quick strip.'),
+              const SizedBox(height: 8),
+              Flexible(
+                child: ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: available.length,
+                  itemBuilder: (_, index) {
+                    final focal = available[index];
+                    return CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text('${_formatLens(focal)} mm'),
+                      value: selected.contains(focal),
+                      onChanged: (enabled) {
+                        setDialogState(() {
+                          if (enabled ?? false) {
+                            selected.add(focal);
+                          } else {
+                            selected.remove(focal);
+                          }
+                        });
+                      },
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel')),
+          FilledButton(
+            onPressed: selected.isEmpty
+                ? null
+                : () {
+                    final result = selected.toList()..sort();
+                    Navigator.of(dialogContext).pop(result);
+                  },
+            child: const Text('Done'),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+Future<CameraFilmWindow?> _showCustomWindowDialog(
+  BuildContext context, {
+  CameraFilmWindow? initial,
+}) async {
+  final width = TextEditingController(
+      text: initial == null ? '' : _formatLens(initial.widthMm));
+  final height = TextEditingController(
+      text: initial == null ? '' : _formatLens(initial.heightMm));
+  String? error;
+  final result = await showDialog<CameraFilmWindow>(
+    context: context,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (_, setDialogState) => AlertDialog(
+        title: const Text('Custom film window'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: width,
+              autofocus: true,
+              keyboardType:
+                  const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(labelText: 'Width (mm)'),
+            ),
+            TextField(
+              controller: height,
+              keyboardType:
+                  const TextInputType.numberWithOptions(decimal: true),
+              decoration:
+                  InputDecoration(labelText: 'Height (mm)', errorText: error),
+              onSubmitted: (_) => _completeCustomWindow(
+                dialogContext,
+                width,
+                height,
+                onError: (message) => setDialogState(() => error = message),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => _completeCustomWindow(
+              dialogContext,
+              width,
+              height,
+              onError: (message) => setDialogState(() => error = message),
+            ),
+            child: const Text('Use window'),
+          ),
+        ],
+      ),
+    ),
+  );
+  width.dispose();
+  height.dispose();
+  return result;
+}
+
+void _completeCustomWindow(
+  BuildContext context,
+  TextEditingController width,
+  TextEditingController height, {
+  required ValueChanged<String> onError,
+}) {
+  final widthMm = double.tryParse(width.text.trim());
+  final heightMm = double.tryParse(height.text.trim());
+  if (widthMm == null ||
+      heightMm == null ||
+      !widthMm.isFinite ||
+      !heightMm.isFinite ||
+      widthMm <= 0 ||
+      heightMm <= 0) {
+    onError('Enter positive width and height in millimetres.');
+    return;
+  }
+  Navigator.of(context)
+      .pop(CameraFilmWindow(widthMm: widthMm, heightMm: heightMm));
 }
 
 class _CameraStatusScreen extends StatelessWidget {
