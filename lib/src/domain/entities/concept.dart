@@ -466,6 +466,13 @@ class ManagedMediaAsset {
     if (pathParts[2] != expectedOwner || pathParts[3] != ownerId) {
       throw ArgumentError('Asset path owner and record owner must match');
     }
+    final fileName = pathParts[4];
+    final extensionIndex = fileName.lastIndexOf('.');
+    if (extensionIndex <= 0 || fileName.substring(0, extensionIndex) != id) {
+      throw ArgumentError(
+        'Managed asset ID must match the filename in its owned path',
+      );
+    }
   }
 
   final String id;
