@@ -63,6 +63,7 @@ class MacosTopBar extends StatelessWidget implements PreferredSizeWidget {
   final VoidCallback onUpload;
   final VoidCallback onAllPhotos;
   final VoidCallback onCollages;
+  final VoidCallback? onConcepts;
   final VoidCallback onTags;
   final VoidCallback onSettings;
   final String title;
@@ -80,6 +81,7 @@ class MacosTopBar extends StatelessWidget implements PreferredSizeWidget {
     required this.onUpload,
     required this.onAllPhotos,
     required this.onCollages,
+    this.onConcepts,
     required this.onTags,
     required this.onSettings,
     this.title = 'Library',
@@ -176,6 +178,14 @@ class MacosTopBar extends StatelessWidget implements PreferredSizeWidget {
                       ),
                       const SizedBox(width: 8),
                       _TopBarIcon(icon: Iconsax.grid_3, onTap: onCollages),
+                      if (onConcepts != null) ...[
+                        const SizedBox(width: 8),
+                        _TopBarIcon(
+                          key: const Key('macos-concepts-action'),
+                          icon: Iconsax.lamp_on,
+                          onTap: onConcepts!,
+                        ),
+                      ],
                       const SizedBox(width: 8),
                       _TopBarIcon(icon: Iconsax.tag_2, onTap: onTags),
                       const SizedBox(width: 8),
@@ -236,6 +246,7 @@ class _TopBarIcon extends StatelessWidget {
   final bool enabled;
 
   const _TopBarIcon({
+    super.key,
     required this.icon,
     required this.onTap,
     this.enabled = true,
@@ -336,6 +347,7 @@ class MacosSidebar extends StatelessWidget {
   final VoidCallback onMain;
   final VoidCallback onAllPhotos;
   final VoidCallback onCollages;
+  final VoidCallback? onConcepts;
   final VoidCallback onTags;
 
   const MacosSidebar({
@@ -344,6 +356,7 @@ class MacosSidebar extends StatelessWidget {
     required this.onAllPhotos,
     required this.onCollages,
     required this.onTags,
+    this.onConcepts,
   });
 
   @override
@@ -382,6 +395,12 @@ class MacosSidebar extends StatelessWidget {
                   label: 'Collages',
                   onTap: onCollages,
                 ),
+                if (onConcepts != null)
+                  _SidebarItem(
+                    icon: Iconsax.lamp_on,
+                    label: 'Concepts',
+                    onTap: onConcepts!,
+                  ),
                 _SidebarItem(
                   icon: Iconsax.tag_2,
                   label: 'Tags',
