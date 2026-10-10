@@ -16,6 +16,7 @@ import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 import 'package:photographers_reference_app/src/domain/entities/tag.dart';
 import 'package:photographers_reference_app/src/domain/entities/tag_category.dart';
 import 'package:photographers_reference_app/src/services/app_reload_service.dart';
+import 'package:photographers_reference_app/src/services/backup_payload.dart';
 
 enum _BackupPhase {
   preparing,
@@ -302,17 +303,19 @@ class BackupService {
 
     print('[Backup] Найдено Hive-файлов: ${hiveFiles.length}');
 
-    // Медиа
-    final photosSrc = Directory(p.join(docs.path, 'photos'));
+    // Managed media roots. `photos` is the legacy Gallery-owned root;
+    // `managed_media` is reserved for Concept cover-only and memo-only files.
+    // Keeping roots explicit makes restore replacement semantics predictable.
+    final mediaRoots = BackupPayload.mediaRoots(docs);
     final mediaFiles = <File>[];
-    if (await photosSrc.exists()) {
-      print('[Backup] Сканируем директорию с фото...');
-      mediaFiles.addAll(
-        photosSrc.listSync(recursive: true).whereType<File>(),
-      );
-    } else {
-      print('[Backup] Папка "photos" не найдена.');
+    for (final mediaRoot in mediaRoots) {
+      if (await mediaRoot.exists()) {
+        print('[Backup] Сканируем managed media: ${mediaRoot.path}');
+      } else {
+        print('[Backup] Папка "${p.basename(mediaRoot.path)}" не найдена.');
+      }
     }
+    mediaFiles.addAll(await BackupPayload.listMediaFiles(docs));
     final totalFiles = hiveFiles.length + mediaFiles.length;
     final totalMediaFiles = mediaFiles.length;
 
@@ -389,17 +392,14 @@ class BackupService {
             print('[Backup] Отмена запрошена во время упаковки.');
             throw _BackupCanceledException();
           }
-          final rel = p.relative(file.path, from: photosSrc.path);
-          final archiveName = p.posix.join(
-            'photos',
-            rel.split(p.separator).join('/'),
-          );
+          final archiveName =
+              BackupPayload.archiveEntryForMediaFile(file, mediaRoots);
           await encoder.addFile(
             file,
             archiveName,
             archive_io.ZipFileEncoder.store,
           );
-          emitFileProgress(p.basename(rel));
+          emitFileProgress(p.basename(archiveName));
         }
       } finally {
         await encoder.close();
@@ -418,26 +418,6 @@ class BackupService {
     } finally {
       if (cancelToken.isCanceled && await File(zipPath).exists()) {
         await File(zipPath).delete();
-      }
-    }
-  }
-
-  static Future<void> _copyDir(
-    Directory from,
-    Directory to, {
-    void Function(String relativePath)? onFileCopied,
-  }) async {
-    await for (final ent in from.list(recursive: true)) {
-      final rel = p.relative(ent.path, from: from.path);
-      final newPath = p.join(to.path, rel);
-      if (ent is File) {
-        await File(newPath).create(recursive: true);
-        await ent.copy(newPath);
-        onFileCopied?.call(rel);
-        print('[Backup] Скопирован файл: $rel');
-      } else if (ent is Directory) {
-        await Directory(newPath).create(recursive: true);
-        print('[Backup] Создана папка: $rel');
       }
     }
   }
@@ -906,9 +886,9 @@ class BackupService {
       final zip = archive.ZipDecoder().decodeBytes(bytes);
       final totalZipFiles = zip.where((file) => file.isFile).length;
       var extractedFiles = 0;
-      await _extractArchive(
+      await BackupPayload.extractArchive(
         zip,
-        restoreDir.path,
+        restoreDir,
         onFileWritten: () {
           extractedFiles += 1;
           updateRestoreProgress(
@@ -924,7 +904,7 @@ class BackupService {
       final root = _resolveRestoreRoot(restoreDir);
       final docs = await getApplicationDocumentsDirectory();
 
-      final currentFilesCount = _countBackupTargetFiles(docs);
+      final currentFilesCount = BackupPayload.countFiles(docs);
       var snapshottedFiles = 0;
       updateRestoreProgress(
         phase: _RestorePhase.snapshottingCurrent,
@@ -932,10 +912,19 @@ class BackupService {
         processedFiles: 0,
         totalFiles: currentFilesCount,
       );
-      await _backupExistingTargets(
-        docs,
-        fallbackDir,
-        onFileCopied: () {
+      final restoreFilesCount = BackupPayload.countFiles(root);
+      var restoredFiles = 0;
+      updateRestoreProgress(
+        phase: _RestorePhase.applyingBackup,
+        progress: 55,
+        processedFiles: 0,
+        totalFiles: restoreFilesCount,
+      );
+      await BackupPayload.replaceTargetsWithPayload(
+        restoreSource: root,
+        documentsDirectory: docs,
+        fallbackDirectory: fallbackDir,
+        onSnapshotFileCopied: () {
           snapshottedFiles += 1;
           updateRestoreProgress(
             phase: _RestorePhase.snapshottingCurrent,
@@ -946,20 +935,7 @@ class BackupService {
             totalFiles: currentFilesCount,
           );
         },
-      );
-      await _deleteExistingBackupTargets(docs);
-      final restoreFilesCount = _countBackupTargetFiles(root);
-      var restoredFiles = 0;
-      updateRestoreProgress(
-        phase: _RestorePhase.applyingBackup,
-        progress: 55,
-        processedFiles: 0,
-        totalFiles: restoreFilesCount,
-      );
-      await _copyRestorePayload(
-        root,
-        docs,
-        onFileCopied: () {
+        onRestoreFileCopied: () {
           restoredFiles += 1;
           updateRestoreProgress(
             phase: _RestorePhase.applyingBackup,
@@ -978,41 +954,12 @@ class BackupService {
 
       await AppReloadService.instance.reload();
     } catch (e) {
-      try {
-        final docs = await getApplicationDocumentsDirectory();
-        final fallbackDir = Directory(p.join(
-          (await getTemporaryDirectory()).path,
-          'backup_fallback',
-        ));
-        if (await fallbackDir.exists()) {
-          await _deleteExistingBackupTargets(docs);
-          await _copyRestorePayload(fallbackDir, docs);
-        }
-      } catch (_) {}
       if (rootNavigator?.canPop() ?? false) {
         rootNavigator!.pop();
       }
       messenger?.showSnackBar(
         const SnackBar(content: Text('Could not restore backup')),
       );
-    }
-  }
-
-  static Future<void> _extractArchive(
-    archive.Archive zip,
-    String destPath, {
-    void Function()? onFileWritten,
-  }) async {
-    for (final file in zip) {
-      final outPath = p.join(destPath, file.name);
-      if (file.isFile) {
-        final outFile = File(outPath);
-        await outFile.create(recursive: true);
-        await outFile.writeAsBytes(file.content as List<int>, flush: true);
-        onFileWritten?.call();
-      } else {
-        await Directory(outPath).create(recursive: true);
-      }
     }
   }
 
@@ -1024,87 +971,5 @@ class BackupService {
       return dirs.first;
     }
     return dir;
-  }
-
-  static Future<void> _deleteExistingBackupTargets(Directory docs) async {
-    final entries = docs.listSync();
-    for (final entry in entries) {
-      if (entry is File) {
-        final name = p.basename(entry.path);
-        if (name.endsWith('.hive') || name.endsWith('.lock')) {
-          await entry.delete();
-        }
-      } else if (entry is Directory) {
-        if (p.basename(entry.path) == 'photos') {
-          await entry.delete(recursive: true);
-        }
-      }
-    }
-  }
-
-  static Future<void> _copyRestorePayload(
-    Directory from,
-    Directory docs, {
-    void Function()? onFileCopied,
-  }) async {
-    final entries = from.listSync();
-    for (final entry in entries) {
-      if (entry is File) {
-        final name = p.basename(entry.path);
-        if (name.endsWith('.hive') || name.endsWith('.lock')) {
-          await entry.copy(p.join(docs.path, name));
-          onFileCopied?.call();
-        }
-      } else if (entry is Directory) {
-        if (p.basename(entry.path) == 'photos') {
-          await _copyDir(
-            entry,
-            Directory(p.join(docs.path, 'photos')),
-            onFileCopied: (_) => onFileCopied?.call(),
-          );
-        }
-      }
-    }
-  }
-
-  static Future<void> _backupExistingTargets(
-    Directory docs,
-    Directory fallbackDir, {
-    void Function()? onFileCopied,
-  }) async {
-    final entries = docs.listSync();
-    for (final entry in entries) {
-      if (entry is File) {
-        final name = p.basename(entry.path);
-        if (name.endsWith('.hive') || name.endsWith('.lock')) {
-          await entry.copy(p.join(fallbackDir.path, name));
-          onFileCopied?.call();
-        }
-      } else if (entry is Directory) {
-        if (p.basename(entry.path) == 'photos') {
-          await _copyDir(
-            entry,
-            Directory(p.join(fallbackDir.path, 'photos')),
-            onFileCopied: (_) => onFileCopied?.call(),
-          );
-        }
-      }
-    }
-  }
-
-  static int _countBackupTargetFiles(Directory dir) {
-    if (!dir.existsSync()) return 0;
-    var count = 0;
-    final entries = dir.listSync(recursive: true, followLinks: false);
-    for (final entry in entries) {
-      if (entry is! File) continue;
-      final path = entry.path;
-      if (path.endsWith('.hive') ||
-          path.endsWith('.lock') ||
-          path.contains('${p.separator}photos${p.separator}')) {
-        count += 1;
-      }
-    }
-    return count;
   }
 }
