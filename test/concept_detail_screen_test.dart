@@ -14,6 +14,40 @@ import 'package:photographers_reference_app/src/presentation/screens/concept_det
 import 'package:photographers_reference_app/src/domain/entities/tag.dart';
 
 void main() {
+  test('deleting a named tab only unassigns its references and retains To-dos',
+      () async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    await repository.saveConcept(concept);
+    await repository.saveTab(ConceptTab(
+      id: 'lighting',
+      conceptId: concept.id,
+      name: 'Lighting',
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'source-reference',
+      conceptId: concept.id,
+      photoId: 'original-photo',
+      tabId: 'lighting',
+      order: 0,
+    ));
+    await repository.addTodo(ConceptTodo(
+      id: 'todo',
+      conceptId: concept.id,
+      referenceId: 'source-reference',
+      order: 0,
+    ));
+
+    await repository.deleteTab('lighting');
+
+    final reference = (await repository.getReferences(concept.id)).single;
+    expect(reference.photoId, 'original-photo');
+    expect(reference.tabId, isNull);
+    expect((await repository.getTodos(concept.id)).single.referenceId,
+        reference.id);
+  });
+
   testWidgets('keeps tabs below intro and pins them while references scroll',
       (tester) async {
     final repository = InMemoryConceptRepository();
@@ -328,6 +362,180 @@ void main() {
     await tester.pump();
     expect(viewerPhotos?.map((photo) => photo.id), ['first', 'selected']);
     expect(viewerIndex, 1);
+  });
+
+  testWidgets('filters All and named tabs and persists the active view',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final allPhoto = _photo('all', path: '/dev/null');
+    final portraitPhoto = _photo('portrait', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.saveTab(ConceptTab(
+      id: 'portraits',
+      conceptId: concept.id,
+      name: 'Portraits',
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'all-reference',
+      conceptId: concept.id,
+      photoId: allPhoto.id,
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'portrait-reference',
+      conceptId: concept.id,
+      photoId: portraitPhoto.id,
+      tabId: 'portraits',
+      order: 1,
+    ));
+
+    await tester
+        .pumpWidget(_app(repository, [allPhoto, portraitPhoto], concept));
+    await tester.pumpAndSettle();
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('concept-reference-all-reference')),
+        findsOneWidget);
+    expect(find.byKey(const Key('concept-reference-portrait-reference')),
+        findsOneWidget);
+
+    await tester.tap(find.text('Portraits'));
+    await tester.pumpAndSettle();
+    expect(
+        find.byKey(const Key('concept-reference-all-reference')), findsNothing);
+    expect(find.byKey(const Key('concept-reference-portrait-reference')),
+        findsOneWidget);
+    expect((await repository.getConcept(concept.id))?.lastActiveTabKey,
+        ConceptTabKey.named('portraits'));
+  });
+
+  testWidgets('To-do hides completed entries then can show and reopen them',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final unfinished = _photo('unfinished', path: '/dev/null');
+    final completed = _photo('completed', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'unfinished-reference',
+      conceptId: concept.id,
+      photoId: unfinished.id,
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'completed-reference',
+      conceptId: concept.id,
+      photoId: completed.id,
+      order: 1,
+    ));
+    await repository.addTodo(ConceptTodo(
+      id: 'unfinished-todo',
+      conceptId: concept.id,
+      referenceId: 'unfinished-reference',
+      order: 0,
+    ));
+    await repository.addTodo(ConceptTodo(
+      id: 'completed-todo',
+      conceptId: concept.id,
+      referenceId: 'completed-reference',
+      order: 1,
+      isDone: true,
+      completedAt: DateTime(2026, 10, 10),
+    ));
+
+    await tester.pumpWidget(_app(repository, [unfinished, completed], concept));
+    await tester.pumpAndSettle();
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('To-do'));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('concept-reference-unfinished-reference')),
+        findsOneWidget);
+    expect(find.byKey(const Key('concept-reference-completed-reference')),
+        findsNothing);
+    expect(find.text('Show completed (1)'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('concept-toggle-completed-todos')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('concept-reference-completed-reference')),
+        findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('concept-todo-done-completed-todo')));
+    await tester.pumpAndSettle();
+    expect(
+        (await repository.getTodos(concept.id))
+            .singleWhere((todo) => todo.id == 'completed-todo')
+            .isDone,
+        isFalse);
+  });
+
+  testWidgets(
+      'reference actions assign a named tab and add To-do while All retains it',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('action-photo', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.saveTab(ConceptTab(
+      id: 'poses',
+      conceptId: concept.id,
+      name: 'Poses',
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'action-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+    ));
+
+    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpAndSettle();
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+        find.byKey(const Key('concept-reference-actions-action-reference')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+        find.byKey(const Key('assign-reference-action-reference-to-poses')));
+    await tester.pumpAndSettle();
+    expect((await repository.getReferences(concept.id)).single.tabId, 'poses');
+    // Assignment is metadata only: All's source/reference still exists.
+    expect(
+        (await repository.getReferences(concept.id)).single.photoId, photo.id);
+
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, 700));
+    await tester.pumpAndSettle();
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+        find.byKey(const Key('concept-reference-actions-action-reference')));
+    await tester.pumpAndSettle();
+    await tester
+        .tap(find.byKey(const Key('add-reference-to-todo-action-reference')));
+    await tester.pumpAndSettle();
+    expect((await repository.getTodos(concept.id)).single.referenceId,
+        'action-reference');
+
+    final restored = await repository.getConcept(concept.id);
+    await tester.pumpWidget(_app(repository, [photo], restored!));
+    await tester.pumpAndSettle();
+    await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('To-do'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('concept-reference-action-reference')),
+        findsOneWidget);
   });
 }
 
