@@ -891,6 +891,13 @@ void main() {
     await tester.pump(kLongPressTimeout + const Duration(milliseconds: 50));
     await drag.moveTo(tester.getCenter(find.text('Batch target')));
     await tester.pump();
+    final dropHighlight = tester.widget<AnimatedContainer>(
+      find.byKey(const Key('concept-tab-drop-highlight-batch-target')),
+    );
+    final dropDecoration = dropHighlight.decoration! as BoxDecoration;
+    final dropForeground = dropHighlight.foregroundDecoration! as BoxDecoration;
+    expect(dropDecoration.boxShadow, isNotEmpty);
+    expect((dropForeground.border! as Border).top.width, 2);
     await drag.up();
     await tester.pumpAndSettle();
 

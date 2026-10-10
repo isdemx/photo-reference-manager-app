@@ -462,6 +462,103 @@ void main() {
     expect(find.bySemanticsLabel('Film focal length slider'), findsOneWidget);
   });
 
+  testWidgets('camera controls stay inside iPhone safe areas', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final runtime =
+        _FakeRuntime(modules: <CameraModuleCapabilities>[backModule]);
+
+    await tester.pumpWidget(MaterialApp(
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(
+          padding: const EdgeInsets.only(top: 47, bottom: 34),
+        ),
+        child: child!,
+      ),
+      home: CameraViewfinderScreen(
+        runtime: runtime,
+        mobilePlatformOverride: true,
+        preferencesStore: MemoryCameraViewfinderPreferencesStore(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(tester.getTopLeft(find.byKey(const Key('camera-top-bar'))).dy, 47);
+    expect(
+      tester.getBottomRight(find.byKey(const Key('camera-shutter-button'))).dy,
+      lessThanOrEqualTo(844 - 34),
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('selected focal chip matches the format chip styling',
+      (tester) async {
+    final runtime =
+        _FakeRuntime(modules: <CameraModuleCapabilities>[backModule]);
+    await tester.pumpWidget(_host(runtime));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Show focal lengths'));
+    await tester.pump();
+
+    final focal = find.byKey(const Key('camera-focal-chip'));
+    final format = find.byKey(const Key('camera-format-chip'));
+    final focalMaterial = tester.widget<Material>(focal);
+    final formatMaterial = tester.widget<Material>(format);
+    expect(focalMaterial.color, formatMaterial.color);
+    expect(focalMaterial.borderRadius, formatMaterial.borderRadius);
+    expect(tester.getSize(focal).height, tester.getSize(format).height);
+  });
+
+  testWidgets('single tap toggles reference fit between contain and cover',
+      (tester) async {
+    final runtime =
+        _FakeRuntime(modules: <CameraModuleCapabilities>[backModule]);
+    await tester.pumpWidget(MaterialApp(
+      home: CameraViewfinderScreen(
+        runtime: runtime,
+        mobilePlatformOverride: true,
+        preferencesStore: MemoryCameraViewfinderPreferencesStore(),
+        referenceContext: const CameraReferenceContext(
+          conceptId: 'concept-1',
+          referenceId: 'reference-1',
+          photoId: 'photo-1',
+          sourcePath: '/test/reference.png',
+        ),
+        referenceOverlayLoader: (_, __) async =>
+            CameraReferenceOverlayImage(MemoryImage(_pngBytes())),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    final fitControl = find.byWidgetPredicate(
+      (widget) =>
+          widget is Semantics && widget.properties.label == 'Reference fit',
+    );
+    expect(tester.widget<Semantics>(fitControl).properties.value, 'Contain');
+
+    final hold = await tester.startGesture(tester.getCenter(fitControl));
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(
+      tester.getRect(find.byKey(const Key('reference-fit-slider'))).bottom,
+      lessThanOrEqualTo(
+        tester.getRect(find.byKey(const Key('reference-fit-button'))).top,
+      ),
+    );
+    await hold.up();
+    await tester.pump();
+
+    await tester.tap(fitControl);
+    await tester.pump();
+    expect(tester.widget<Semantics>(fitControl).properties.value, 'Cover');
+
+    await tester.tap(fitControl);
+    await tester.pump();
+    expect(tester.widget<Semantics>(fitControl).properties.value, 'Contain');
+  });
+
   testWidgets('renders a reference overlay, transforms modes and flips it',
       (tester) async {
     final runtime =

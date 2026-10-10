@@ -114,6 +114,39 @@ void main() {
       expect(find.text('A study in stillness'), findsOneWidget);
     });
 
+    testWidgets('embedded create action stays above the bottom safe area',
+        (tester) async {
+      final concepts = InMemoryConceptRepository();
+      final photos = _TestPhotoRepository();
+
+      await tester.pumpWidget(
+        MultiRepositoryProvider(
+          providers: [
+            RepositoryProvider<ConceptRepository>.value(value: concepts),
+            RepositoryProvider<PhotoRepository>.value(value: photos),
+          ],
+          child: BlocProvider(
+            create: (_) =>
+                PhotoBloc(photoRepository: photos)..add(LoadPhotos()),
+            child: const MediaQuery(
+              data: MediaQueryData(
+                size: Size(800, 600),
+                padding: EdgeInsets.only(bottom: 34),
+              ),
+              child: MaterialApp(
+                home: Scaffold(body: ConceptsScreen(embedded: true)),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final actionBottom =
+          tester.getBottomRight(find.byKey(const Key('create-concept'))).dy;
+      expect(actionBottom, 550);
+    });
+
     testWidgets('persists a selected shoot date and can clear it',
         (tester) async {
       final concepts = InMemoryConceptRepository();

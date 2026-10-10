@@ -104,12 +104,13 @@ class _ConceptsScreenState extends State<ConceptsScreen> {
       },
     );
     if (widget.embedded) {
+      final bottomSafeArea = MediaQuery.paddingOf(context).bottom;
       return Stack(
         children: [
           content,
           Positioned(
             right: 16,
-            bottom: 16,
+            bottom: bottomSafeArea + 16,
             child: FloatingCreateAction(
               key: const Key('create-concept'),
               onPressed: _openEditor,

@@ -836,6 +836,7 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
   @override
   Widget build(BuildContext context) {
     final capability = _capability;
+    final safePadding = MediaQuery.paddingOf(context);
     final baseAspectRatio = _preferences.format.aspectRatio(
       customWindow: _preferences.customWindow,
     );
@@ -858,13 +859,14 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
                   // format-dependent viewfinder flow. This keeps the lens
                   // rail and reference panel anchored when a wide 3:2 frame
                   // is selected, while giving the frame the entire width.
-                  const topClearance = 44.0;
+                  final topClearance = safePadding.top + 44.0;
                   const lensRackHeight = 40.0;
-                  const shutterClearance = 64.0;
+                  final shutterBottom = safePadding.bottom + 8.0;
+                  final shutterClearance = shutterBottom + 70.0 + 8.0;
                   const referenceHeight = 108.0;
                   const referenceGap = 8.0;
                   const guideGap = 8.0;
-                  const referenceBottom = 64.0;
+                  final referenceBottom = shutterClearance;
                   final controlsBottom = hasReference
                       ? referenceBottom + referenceHeight
                       : shutterClearance;
@@ -992,7 +994,9 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
                             }),
                             onFitChanged: (value) =>
                                 setState(() => _referenceFit = value),
-                            onResetFit: () => setState(() => _referenceFit = 0),
+                            onToggleFit: () => setState(
+                              () => _referenceFit = _referenceFit < .5 ? 1 : 0,
+                            ),
                             onMode: _setReferenceMode,
                             onFlip: () => setState(
                                 () => _referenceFlipped = !_referenceFlipped),
@@ -1004,7 +1008,7 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
               ),
             ),
             Positioned(
-              top: 0,
+              top: safePadding.top,
               left: 0,
               right: 0,
               child: _CameraTopBar(
@@ -1027,7 +1031,7 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
             Positioned(
               left: 0,
               right: 0,
-              bottom: -8,
+              bottom: safePadding.bottom + 8,
               child: Center(
                 child: frozen
                     ? _FrozenSaveActions(
@@ -1040,6 +1044,7 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
                         onContinue: _continueLivePreview,
                       )
                     : Semantics(
+                        key: const Key('camera-shutter-button'),
                         button: true,
                         label: 'Freeze preview',
                         child: InkWell(
@@ -1407,7 +1412,7 @@ class _ReferenceOverlayControls extends StatelessWidget {
     required this.flipped,
     required this.onOpacityChanged,
     required this.onFitChanged,
-    required this.onResetFit,
+    required this.onToggleFit,
     required this.onMode,
     required this.onFlip,
   });
@@ -1420,7 +1425,7 @@ class _ReferenceOverlayControls extends StatelessWidget {
   final bool flipped;
   final ValueChanged<double> onOpacityChanged;
   final ValueChanged<double> onFitChanged;
-  final VoidCallback onResetFit;
+  final VoidCallback onToggleFit;
   final ValueChanged<CameraReferenceOverlayMode> onMode;
   final VoidCallback onFlip;
 
@@ -1469,7 +1474,7 @@ class _ReferenceOverlayControls extends StatelessWidget {
                     value: fit,
                     enabled: available && !loading,
                     onChanged: onFitChanged,
-                    onReset: onResetFit,
+                    onToggle: onToggleFit,
                   ),
                 ],
               ),
@@ -1509,13 +1514,13 @@ class _ReferenceFitControl extends StatefulWidget {
     required this.value,
     required this.enabled,
     required this.onChanged,
-    required this.onReset,
+    required this.onToggle,
   });
 
   final double value;
   final bool enabled;
   final ValueChanged<double> onChanged;
-  final VoidCallback onReset;
+  final VoidCallback onToggle;
 
   @override
   State<_ReferenceFitControl> createState() => _ReferenceFitControlState();
@@ -1569,7 +1574,7 @@ class _ReferenceFitControlState extends State<_ReferenceFitControl> {
         decreasedValue:
             '${((widget.value - .1).clamp(0, 1) * 100).round()} percent toward cover',
         button: true,
-        onTap: widget.enabled ? widget.onReset : null,
+        onTap: widget.enabled ? widget.onToggle : null,
         onIncrease: widget.enabled
             ? () => widget.onChanged((widget.value + .1).clamp(0, 1))
             : null,
@@ -1577,10 +1582,10 @@ class _ReferenceFitControlState extends State<_ReferenceFitControl> {
             ? () => widget.onChanged((widget.value - .1).clamp(0, 1))
             : null,
         child: Tooltip(
-          message: 'Tap for Contain · hold and slide for Cover',
+          message: 'Tap to toggle Contain/Cover · hold and slide to adjust',
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: widget.enabled ? widget.onReset : null,
+            onTap: widget.enabled ? widget.onToggle : null,
             onLongPressStart: widget.enabled ? _start : null,
             onLongPressMoveUpdate: widget.enabled ? _move : null,
             onLongPressEnd: widget.enabled ? (_) => _end() : null,
@@ -1593,17 +1598,19 @@ class _ReferenceFitControlState extends State<_ReferenceFitControl> {
                 children: [
                   if (_held)
                     Positioned(
-                      top: -54,
-                      bottom: -54,
+                      bottom: 39,
+                      height: 116,
                       left: 14,
                       right: 14,
                       child: IgnorePointer(
                         child: CustomPaint(
+                          key: const Key('reference-fit-slider'),
                           painter: _ReferenceFitSliderPainter(widget.value),
                         ),
                       ),
                     ),
                   DecoratedBox(
+                    key: const Key('reference-fit-button'),
                     decoration: BoxDecoration(
                       color: const Color(0xff292e36),
                       shape: BoxShape.circle,
@@ -1757,6 +1764,7 @@ class _CameraTopBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => SizedBox(
+        key: const Key('camera-top-bar'),
         height: 44,
         child: Row(
           children: [
@@ -1774,31 +1782,38 @@ class _CameraTopBar extends StatelessWidget {
               tooltip:
                   lensRailVisible ? 'Hide focal lengths' : 'Show focal lengths',
               onTap: onToggleLensRail,
-              selected: lensRailVisible,
-              child: Text(
-                focalLabel,
-                style: const TextStyle(color: Colors.white, fontSize: 13),
+              child: SizedBox(
+                height: 18,
+                child: Center(
+                  child: Text(
+                    focalLabel,
+                    style: const TextStyle(color: Colors.white, fontSize: 13),
+                  ),
+                ),
               ),
             ),
             const SizedBox(width: 5),
             Material(
+              key: const Key('camera-format-chip'),
               color: const Color(0xff20252d),
               borderRadius: BorderRadius.circular(20),
               child: InkWell(
                 borderRadius: BorderRadius.circular(20),
                 onTap: onFormat,
-                child: Padding(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(formatLabel,
-                          style: const TextStyle(
-                              color: Colors.white, fontSize: 13)),
-                      const Icon(Icons.keyboard_arrow_down,
-                          size: 18, color: Colors.white70),
-                    ],
+                child: SizedBox(
+                  height: 34,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 11),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(formatLabel,
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 13)),
+                        const Icon(Icons.keyboard_arrow_down,
+                            size: 18, color: Colors.white70),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -1827,31 +1842,28 @@ class _CameraHeaderChip extends StatelessWidget {
   const _CameraHeaderChip({
     required this.tooltip,
     required this.onTap,
-    required this.selected,
     required this.child,
   });
 
   final String tooltip;
   final VoidCallback onTap;
-  final bool selected;
   final Widget child;
 
   @override
   Widget build(BuildContext context) => Tooltip(
         message: tooltip,
         child: Material(
-          color: selected ? const Color(0xff34404b) : const Color(0xff20252d),
+          key: const Key('camera-focal-chip'),
+          color: const Color(0xff20252d),
           borderRadius: BorderRadius.circular(20),
           child: InkWell(
             onTap: onTap,
             borderRadius: BorderRadius.circular(20),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minWidth: 48, minHeight: 36),
-              child: Center(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 9),
-                  child: child,
-                ),
+            child: SizedBox(
+              height: 34,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 11),
+                child: child,
               ),
             ),
           ),

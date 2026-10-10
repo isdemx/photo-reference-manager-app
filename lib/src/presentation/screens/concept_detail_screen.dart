@@ -1233,18 +1233,56 @@ class _ConceptTabDropTarget extends StatelessWidget {
   ) onMoveReferencesToTarget;
 
   @override
-  Widget build(BuildContext context) => DragTarget<_ReferenceDragPayload>(
-        onWillAcceptWithDetails: (details) => acceptsMove,
-        onAcceptWithDetails: (details) => onMoveReferencesToTarget(
-          details.data.references,
-          target,
-        ),
-        builder: (context, candidates, _) => AnimatedScale(
-          scale: candidates.isEmpty ? 1 : 1.06,
+  Widget build(BuildContext context) {
+    final colors = context.appThemeColors;
+    final targetKey = target.isTodo
+        ? 'todo'
+        : target.tabId == null
+            ? 'all'
+            : target.tabId!;
+    return DragTarget<_ReferenceDragPayload>(
+      onWillAcceptWithDetails: (details) => acceptsMove,
+      onAcceptWithDetails: (details) => onMoveReferencesToTarget(
+        details.data.references,
+        target,
+      ),
+      builder: (context, candidates, _) {
+        final highlighted = acceptsMove && candidates.isNotEmpty;
+        return AnimatedContainer(
+          key: Key('concept-tab-drop-highlight-$targetKey'),
           duration: const Duration(milliseconds: 120),
-          child: child,
-        ),
-      );
+          curve: Curves.easeOutCubic,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(20),
+            boxShadow: highlighted
+                ? [
+                    BoxShadow(
+                      color: colors.accent.withValues(alpha: .42),
+                      blurRadius: 12,
+                      spreadRadius: 1,
+                    ),
+                  ]
+                : const [],
+          ),
+          foregroundDecoration: BoxDecoration(
+            color: highlighted
+                ? colors.accent.withValues(alpha: .12)
+                : Colors.transparent,
+            border: Border.all(
+              color: highlighted ? colors.accent : Colors.transparent,
+              width: 2,
+            ),
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: AnimatedScale(
+            scale: highlighted ? 1.06 : 1,
+            duration: const Duration(milliseconds: 120),
+            child: child,
+          ),
+        );
+      },
+    );
+  }
 }
 
 class _ConceptTabChip extends StatelessWidget {
