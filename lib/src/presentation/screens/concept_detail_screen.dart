@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/services.dart';
@@ -77,7 +78,10 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
   final Map<String, ConceptTodo> _todoOverrides = <String, ConceptTodo>{};
   final Map<String, NormalizedFrame> _reframeDrafts =
       <String, NormalizedFrame>{};
+  final Map<String, NormalizedFrame> _persistedReframeOverrides =
+      <String, NormalizedFrame>{};
   String? _activeReframeReferenceId;
+  final ScrollController _pageScrollController = ScrollController();
   final ScrollController _tabScrollController = ScrollController();
   final GlobalKey _tabStripKey = GlobalKey(debugLabel: 'concept-sticky-tabs');
 
@@ -331,6 +335,7 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
 
   @override
   void dispose() {
+    _pageScrollController.dispose();
     _tabScrollController.dispose();
     super.dispose();
   }
@@ -363,7 +368,10 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
     }
     setState(() {
       _activeReframeReferenceId = reference.id;
-      _reframeDrafts.putIfAbsent(reference.id, () => reference.frame);
+      _reframeDrafts.putIfAbsent(
+        reference.id,
+        () => _persistedReframeOverrides[reference.id] ?? reference.frame,
+      );
     });
   }
 
@@ -375,6 +383,7 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
     final draft = _reframeDrafts.remove(referenceId);
     if (mounted) {
       setState(() {
+        if (draft != null) _persistedReframeOverrides[referenceId] = draft;
         if (_activeReframeReferenceId == referenceId) {
           _activeReframeReferenceId = null;
         }
@@ -394,19 +403,20 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
     ConceptReference reference,
   ) {
     if (photos.isEmpty) return;
+    final frame = _persistedReframeOverrides[reference.id] ?? reference.frame;
     final cameraContext = CameraReferenceContext(
       conceptId: _concept.id,
       referenceId: reference.id,
       photoId: photos[index].id,
       sourcePath: _pathFor(photos[index]),
       initialFrame: CameraReferenceFrame(
-        cropLeft: reference.frame.cropLeft,
-        cropTop: reference.frame.cropTop,
-        cropRight: reference.frame.cropRight,
-        cropBottom: reference.frame.cropBottom,
-        scale: reference.frame.scale,
-        offsetX: reference.frame.offsetX,
-        offsetY: reference.frame.offsetY,
+        cropLeft: frame.cropLeft,
+        cropTop: frame.cropTop,
+        cropRight: frame.cropRight,
+        cropBottom: frame.cropBottom,
+        scale: frame.scale,
+        offsetX: frame.offsetX,
+        offsetY: frame.offsetY,
       ),
     );
     showPhotoViewerOverlay(
@@ -445,9 +455,15 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
 
   Future<void> _openCanvas(String tabKey) async {
     await Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (_) => ConceptCanvasScreen(concept: _concept, tabKey: tabKey),
-      ),
+      isAppleMobilePlatform
+          ? CupertinoPageRoute<void>(
+              builder: (_) =>
+                  ConceptCanvasScreen(concept: _concept, tabKey: tabKey),
+            )
+          : MaterialPageRoute<void>(
+              builder: (_) =>
+                  ConceptCanvasScreen(concept: _concept, tabKey: tabKey),
+            ),
     );
     if (!mounted) return;
     final reloaded = _load(_repository!);
@@ -497,7 +513,11 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
     return FutureBuilder<_ConceptDetailData>(
       future: _detail,
       builder: (context, snapshot) {
-        if (snapshot.connectionState != ConnectionState.done) {
+        // Repository writes may replace [_detail]. FutureBuilder retains its
+        // old data while the replacement resolves, so keep that content on
+        // screen rather than flashing a loader and throwing the user back to
+        // the top of the Concept.
+        if (!snapshot.hasData) {
           return const Scaffold(
             body: Center(child: CircularProgressIndicator()),
           );
@@ -540,20 +560,21 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
                     onCreateTab: _createTab,
                     onDeleteTab: _deleteTab,
                     onToggleTodo: _toggleTodo,
-                    onAssignReferenceToTab: _assignReferenceToTab,
-                    onAddReferenceToTodo: _addReferenceToTodo,
                     interactionMode: _interactionMode,
                     selectedReferenceIds: _selectedReferenceIds,
                     onSetInteractionMode: _setInteractionMode,
                     onToggleSelection: _toggleSelection,
+                    onClearSelection: _clearSelection,
                     onMoveReferenceToTarget: _moveReferenceToTarget,
                     activeReframeReferenceId: _activeReframeReferenceId,
                     reframeDrafts: _reframeDrafts,
+                    persistedReframeFrames: _persistedReframeOverrides,
                     onBeginReframe: _beginReframe,
                     onUpdateReframe: _updateReframe,
                     onCommitReframe: _commitReframe,
                     onOpenCanvas: _openCanvas,
                     onOpenCamera: _openCameraWithoutReference,
+                    pageScrollController: _pageScrollController,
                     tabScrollController: _tabScrollController,
                     tabStripKey: _tabStripKey,
                     onMoveDragUpdate: _autoScrollTabsForDrag,
@@ -570,6 +591,16 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
                       child: _ConceptSelectionActions(
                         onClear: _clearSelection,
                         onAddToTodo: _addSelectedToTodo,
+                        photos: entries
+                            .where(
+                              (entry) =>
+                                  _selectedReferenceIds
+                                      .contains(entry.reference.id) &&
+                                  entry.isAvailable,
+                            )
+                            .map((entry) => entry.photo!)
+                            .toList(growable: false),
+                        allPhotos: allPhotos,
                       ),
                     ),
                 ],
@@ -607,20 +638,21 @@ class _ConceptScrollView extends StatelessWidget {
     required this.onCreateTab,
     required this.onDeleteTab,
     required this.onToggleTodo,
-    required this.onAssignReferenceToTab,
-    required this.onAddReferenceToTodo,
     required this.interactionMode,
     required this.selectedReferenceIds,
     required this.onSetInteractionMode,
     required this.onToggleSelection,
+    required this.onClearSelection,
     required this.onMoveReferenceToTarget,
     required this.activeReframeReferenceId,
     required this.reframeDrafts,
+    required this.persistedReframeFrames,
     required this.onBeginReframe,
     required this.onUpdateReframe,
     required this.onCommitReframe,
     required this.onOpenCanvas,
     required this.onOpenCamera,
+    required this.pageScrollController,
     required this.tabScrollController,
     required this.tabStripKey,
     required this.onMoveDragUpdate,
@@ -645,23 +677,23 @@ class _ConceptScrollView extends StatelessWidget {
   final Future<void> Function() onCreateTab;
   final Future<void> Function(ConceptTab tab) onDeleteTab;
   final Future<void> Function(ConceptTodo todo) onToggleTodo;
-  final Future<void> Function(ConceptReference reference, String? tabId)
-      onAssignReferenceToTab;
-  final Future<void> Function(ConceptReference reference) onAddReferenceToTodo;
   final _ConceptInteractionMode interactionMode;
   final Set<String> selectedReferenceIds;
   final ValueChanged<_ConceptInteractionMode> onSetInteractionMode;
   final ValueChanged<ConceptReference> onToggleSelection;
+  final VoidCallback onClearSelection;
   final Future<void> Function(ConceptReference reference, _MoveTarget target)
       onMoveReferenceToTarget;
   final String? activeReframeReferenceId;
   final Map<String, NormalizedFrame> reframeDrafts;
+  final Map<String, NormalizedFrame> persistedReframeFrames;
   final ValueChanged<ConceptReference> onBeginReframe;
   final void Function(ConceptReference reference, NormalizedFrame frame)
       onUpdateReframe;
   final Future<void> Function(String referenceId) onCommitReframe;
   final ValueChanged<String> onOpenCanvas;
   final VoidCallback onOpenCamera;
+  final ScrollController pageScrollController;
   final ScrollController tabScrollController;
   final GlobalKey tabStripKey;
   final ValueChanged<Offset> onMoveDragUpdate;
@@ -687,6 +719,10 @@ class _ConceptScrollView extends StatelessWidget {
     final completedCount = detail.todos.where((todo) => todo.isDone).length;
     final content = CustomScrollView(
       key: const Key('concept-detail-scroll'),
+      controller: pageScrollController,
+      physics: activeReframeReferenceId == null
+          ? const AlwaysScrollableScrollPhysics()
+          : const NeverScrollableScrollPhysics(),
       slivers: [
         SliverAppBar(
           key: const Key('concept-compact-header'),
@@ -695,39 +731,49 @@ class _ConceptScrollView extends StatelessWidget {
           surfaceTintColor: Colors.transparent,
           titleSpacing: 0,
           title: Text(
-            '${concept.title} · ${entries.length}',
+            selectedReferenceIds.isNotEmpty
+                ? 'Selected: ${selectedReferenceIds.length}/${entries.length}'
+                : '${concept.title} · ${entries.length}',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
           actions: [
-            if (isMobilePlatform)
+            if (selectedReferenceIds.isNotEmpty)
               IconButton(
-                key: const Key('open-temporary-concept-camera'),
-                tooltip: 'Open camera',
-                onPressed: onOpenCamera,
-                icon: const Icon(Icons.camera_alt_outlined),
+                tooltip: 'Cancel selection',
+                onPressed: onClearSelection,
+                icon: const Icon(Icons.close),
+              )
+            else ...[
+              if (isMobilePlatform)
+                IconButton(
+                  key: const Key('open-temporary-concept-camera'),
+                  tooltip: 'Open camera',
+                  onPressed: onOpenCamera,
+                  icon: const Icon(Icons.camera_alt_outlined),
+                ),
+              _HeaderModeButton(
+                buttonKey: const Key('concept-move-mode'),
+                label: 'Move',
+                icon: Icons.drive_file_move_outline,
+                selected: interactionMode == _ConceptInteractionMode.move,
+                onPressed: () =>
+                    onSetInteractionMode(_ConceptInteractionMode.move),
               ),
-            _HeaderModeButton(
-              buttonKey: const Key('concept-move-mode'),
-              label: 'Move',
-              icon: Icons.drive_file_move_outline,
-              selected: interactionMode == _ConceptInteractionMode.move,
-              onPressed: () =>
-                  onSetInteractionMode(_ConceptInteractionMode.move),
-            ),
-            _HeaderModeButton(
-              buttonKey: const Key('concept-reframe-mode'),
-              label: 'Reframe',
-              icon: Icons.crop,
-              selected: interactionMode == _ConceptInteractionMode.reframe,
-              onPressed: () =>
-                  onSetInteractionMode(_ConceptInteractionMode.reframe),
-            ),
-            TextButton(
-              key: const Key('edit-concept'),
-              onPressed: onEdit,
-              child: const Text('Edit Concept'),
-            ),
+              _HeaderModeButton(
+                buttonKey: const Key('concept-reframe-mode'),
+                label: 'Reframe',
+                icon: Icons.crop,
+                selected: interactionMode == _ConceptInteractionMode.reframe,
+                onPressed: () =>
+                    onSetInteractionMode(_ConceptInteractionMode.reframe),
+              ),
+              TextButton(
+                key: const Key('edit-concept'),
+                onPressed: onEdit,
+                child: const Text('Edit Concept'),
+              ),
+            ],
           ],
         ),
         SliverPadding(
@@ -815,22 +861,10 @@ class _ConceptScrollView extends StatelessWidget {
                   onReplace: () => onReplaceReference(entry.reference),
                   todo: todo,
                   onToggleTodo: todo == null ? null : () => onToggleTodo(todo),
-                  tabs: detail.tabs,
-                  onAssignToTab: (tabId) =>
-                      onAssignReferenceToTab(entry.reference, tabId),
-                  onAddToTodo: todo == null
-                      ? () => onAddReferenceToTodo(entry.reference)
-                      : null,
                   interactionMode: interactionMode,
                   isSelected: selectedReferenceIds.contains(entry.reference.id),
                   selectionActive: selectedReferenceIds.isNotEmpty,
                   onSelect: () => onToggleSelection(entry.reference),
-                  onMoveFallback: () => _showMoveToTabSheet(
-                    context,
-                    reference: entry.reference,
-                    tabs: detail.tabs,
-                    onMove: onMoveReferenceToTarget,
-                  ),
                   reframeActive: activeReframeReferenceId == entry.reference.id,
                   anotherReframeActive: activeReframeReferenceId != null &&
                       activeReframeReferenceId != entry.reference.id,
@@ -838,6 +872,7 @@ class _ConceptScrollView extends StatelessWidget {
                       ? null
                       : () => onCommitReframe(activeReframeReferenceId!),
                   reframeFrame: reframeDrafts[entry.reference.id] ??
+                      persistedReframeFrames[entry.reference.id] ??
                       entry.reference.frame,
                   onBeginReframe: () => onBeginReframe(entry.reference),
                   onUpdateReframe: (frame) =>
@@ -1186,15 +1221,11 @@ class _ReferenceCard extends StatefulWidget {
     required this.onReplace,
     required this.todo,
     required this.onToggleTodo,
-    required this.tabs,
-    required this.onAssignToTab,
-    required this.onAddToTodo,
     required this.imageBuilder,
     required this.interactionMode,
     required this.isSelected,
     required this.selectionActive,
     required this.onSelect,
-    required this.onMoveFallback,
     required this.reframeActive,
     required this.anotherReframeActive,
     required this.onDismissAnotherReframe,
@@ -1212,15 +1243,11 @@ class _ReferenceCard extends StatefulWidget {
   final Future<void> Function()? onReplace;
   final ConceptTodo? todo;
   final Future<void> Function()? onToggleTodo;
-  final List<ConceptTab> tabs;
-  final Future<void> Function(String? tabId) onAssignToTab;
-  final Future<void> Function()? onAddToTodo;
   final Widget Function(Photo photo, Widget unavailable)? imageBuilder;
   final _ConceptInteractionMode interactionMode;
   final bool isSelected;
   final bool selectionActive;
   final VoidCallback onSelect;
-  final VoidCallback onMoveFallback;
   final bool reframeActive;
   final bool anotherReframeActive;
   final Future<void> Function()? onDismissAnotherReframe;
@@ -1353,22 +1380,6 @@ class _ReferenceCardState extends State<_ReferenceCard> {
                     ),
                   ),
                 ),
-              if (widget.interactionMode == _ConceptInteractionMode.move &&
-                  widget.entry.isAvailable)
-                Positioned(
-                  right: 6,
-                  bottom: 6,
-                  child: IconButton(
-                    key: Key('move-reference-${widget.entry.reference.id}'),
-                    tooltip: 'Move to tab…',
-                    onPressed: widget.onMoveFallback,
-                    style: IconButton.styleFrom(
-                      backgroundColor: Colors.black.withValues(alpha: 0.48),
-                      foregroundColor: Colors.white,
-                    ),
-                    icon: const Icon(Icons.drive_file_move_outline),
-                  ),
-                ),
               AnimatedOpacity(
                 opacity: widget.todo?.isDone ?? false ? 1 : 0,
                 duration: MediaQuery.disableAnimationsOf(context)
@@ -1404,32 +1415,6 @@ class _ReferenceCardState extends State<_ReferenceCard> {
                     ),
                   ),
                 ),
-              Positioned(
-                left: 4,
-                top: 4,
-                child: Semantics(
-                  button: true,
-                  label: 'Reference actions',
-                  child: IconButton(
-                    key: Key(
-                        'concept-reference-actions-${widget.entry.reference.id}'),
-                    tooltip: 'Reference actions',
-                    onPressed: () => _showReferenceActions(
-                      context,
-                      reference: widget.entry.reference,
-                      tabs: widget.tabs,
-                      hasTodo: widget.todo != null,
-                      onAssignToTab: widget.onAssignToTab,
-                      onAddToTodo: widget.onAddToTodo,
-                    ),
-                    style: IconButton.styleFrom(
-                      backgroundColor: Colors.black.withValues(alpha: 0.48),
-                      foregroundColor: Colors.white,
-                    ),
-                    icon: const Icon(Icons.more_horiz),
-                  ),
-                ),
-              ),
             ],
           ),
         ),
@@ -1542,101 +1527,6 @@ class _FramedReferenceImage extends StatelessWidget {
             ),
           );
         },
-      );
-}
-
-Future<void> _showReferenceActions(
-  BuildContext context, {
-  required ConceptReference reference,
-  required List<ConceptTab> tabs,
-  required bool hasTodo,
-  required Future<void> Function(String? tabId) onAssignToTab,
-  required Future<void> Function()? onAddToTodo,
-}) =>
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (sheetContext) => SafeArea(
-        child: _ReferenceActionsSheet(
-          reference: reference,
-          tabs: tabs,
-          hasTodo: hasTodo,
-          onAssignToTab: onAssignToTab,
-          onAddToTodo: onAddToTodo,
-        ),
-      ),
-    );
-
-class _ReferenceActionsSheet extends StatelessWidget {
-  const _ReferenceActionsSheet({
-    required this.reference,
-    required this.tabs,
-    required this.hasTodo,
-    required this.onAssignToTab,
-    required this.onAddToTodo,
-  });
-
-  final ConceptReference reference;
-  final List<ConceptTab> tabs;
-  final bool hasTodo;
-  final Future<void> Function(String? tabId) onAssignToTab;
-  final Future<void> Function()? onAddToTodo;
-
-  Future<void> _assign(BuildContext context, String? tabId) async {
-    await onAssignToTab(tabId);
-    if (context.mounted) Navigator.of(context).pop();
-  }
-
-  Future<void> _addToTodo(BuildContext context) async {
-    await onAddToTodo?.call();
-    if (context.mounted) Navigator.of(context).pop();
-  }
-
-  @override
-  Widget build(BuildContext context) => Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const ListTile(title: Text('Reference actions')),
-          if (onAddToTodo != null)
-            ListTile(
-              key: Key('add-reference-to-todo-${reference.id}'),
-              leading: const Icon(Icons.check_circle_outline),
-              title: const Text('Add to To-do'),
-              onTap: () => _addToTodo(context),
-            )
-          else if (hasTodo)
-            const ListTile(
-              leading: Icon(Icons.check_circle_outline),
-              title: Text('Already in To-do'),
-            ),
-          if (tabs.isNotEmpty) ...[
-            const Divider(),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 4, 16, 4),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text('Assign to tab'),
-              ),
-            ),
-            for (final tab in tabs)
-              ListTile(
-                key: Key('assign-reference-${reference.id}-to-${tab.id}'),
-                leading: Icon(reference.tabId == tab.id
-                    ? Icons.radio_button_checked
-                    : Icons.radio_button_off),
-                title: Text(tab.name),
-                onTap: () => _assign(context, tab.id),
-              ),
-            if (reference.tabId != null)
-              ListTile(
-                key: Key('remove-reference-${reference.id}-from-tab'),
-                leading: const Icon(Icons.remove_circle_outline),
-                title: const Text('Remove from tab'),
-                onTap: () => _assign(context, null),
-              ),
-          ],
-          const SizedBox(height: 8),
-        ],
       );
 }
 
@@ -1880,19 +1770,21 @@ class _ConceptSelectionActions extends StatelessWidget {
   const _ConceptSelectionActions({
     required this.onClear,
     required this.onAddToTodo,
+    required this.photos,
+    required this.allPhotos,
   });
 
   final VoidCallback onClear;
   final Future<void> Function() onAddToTodo;
+  final List<Photo> photos;
+  final List<Photo> allPhotos;
 
   @override
-  Widget build(BuildContext context) => MobileMultiSelectBar(
-        actions: [
-          IconButton(
-            tooltip: 'Cancel selection',
-            onPressed: onClear,
-            icon: const Icon(Iconsax.close_circle, color: Colors.white),
-          ),
+  Widget build(BuildContext context) => GalleryMultiSelectActions(
+        photos: photos,
+        allPhotos: allPhotos,
+        onSelectionConsumed: onClear,
+        extraActions: [
           IconButton(
             tooltip: 'Add selected to To-do',
             onPressed: () => unawaited(onAddToTodo()),
@@ -1900,114 +1792,6 @@ class _ConceptSelectionActions extends StatelessWidget {
           ),
         ],
       );
-}
-
-Future<void> _showMoveToTabSheet(
-  BuildContext context, {
-  required ConceptReference reference,
-  required List<ConceptTab> tabs,
-  required Future<void> Function(ConceptReference reference, _MoveTarget target)
-      onMove,
-}) =>
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (_) => _MoveToTabSheet(
-        reference: reference,
-        tabs: tabs,
-        onMove: onMove,
-      ),
-    );
-
-class _MoveToTabSheet extends StatefulWidget {
-  const _MoveToTabSheet({
-    required this.reference,
-    required this.tabs,
-    required this.onMove,
-  });
-
-  final ConceptReference reference;
-  final List<ConceptTab> tabs;
-  final Future<void> Function(ConceptReference reference, _MoveTarget target)
-      onMove;
-
-  @override
-  State<_MoveToTabSheet> createState() => _MoveToTabSheetState();
-}
-
-class _MoveToTabSheetState extends State<_MoveToTabSheet> {
-  String _query = '';
-
-  Future<void> _move(_MoveTarget target) async {
-    await widget.onMove(widget.reference, target);
-    if (mounted) Navigator.of(context).pop();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final visibleTabs = widget.tabs
-        .where((tab) => tab.name.toLowerCase().contains(_query.toLowerCase()))
-        .toList(growable: false);
-    return SafeArea(
-      child: SizedBox(
-        height: 460,
-        child: Column(
-          children: [
-            const ListTile(
-              title: Text('Move to tab'),
-              subtitle: Text('Drag to a visible tab or search every tab here.'),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: TextField(
-                key: const Key('move-to-tab-search'),
-                autofocus: true,
-                onChanged: (value) => setState(() => _query = value),
-                decoration: const InputDecoration(
-                  prefixIcon: Icon(Icons.search),
-                  hintText: 'Search tabs',
-                ),
-              ),
-            ),
-            ListTile(
-              key: Key('move-reference-${widget.reference.id}-to-todo'),
-              leading: const Icon(Icons.check_circle_outline),
-              title: const Text('To-do'),
-              subtitle: const Text('Copies this reference into the checklist'),
-              onTap: () => _move(const _MoveTarget.todo()),
-            ),
-            Expanded(
-              child: ListView(
-                children: [
-                  for (final tab in visibleTabs)
-                    ListTile(
-                      key: Key(
-                          'move-reference-${widget.reference.id}-to-${tab.id}'),
-                      leading: const Icon(Icons.drive_file_move_outline),
-                      title: Text(tab.name),
-                      onTap: () => _move(_MoveTarget.tab(tab.id)),
-                    ),
-                  if (visibleTabs.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.all(24),
-                      child: Center(child: Text('No matching tabs')),
-                    ),
-                  if (widget.reference.tabId != null)
-                    ListTile(
-                      key: Key(
-                          'remove-reference-${widget.reference.id}-from-tab-move'),
-                      leading: const Icon(Icons.remove_circle_outline),
-                      title: const Text('Remove from tab'),
-                      onTap: () => _move(const _MoveTarget.removeFromTab()),
-                    ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 }
 
 class _ReframeDialog extends StatefulWidget {

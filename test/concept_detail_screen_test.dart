@@ -522,19 +522,12 @@ void main() {
         isFalse);
   });
 
-  testWidgets(
-      'reference actions assign a named tab and add To-do while All retains it',
+  testWidgets('reference cards do not show a redundant actions menu',
       (tester) async {
     final repository = InMemoryConceptRepository();
     final concept = _concept();
     final photo = _photo('action-photo', path: '/dev/null');
     await repository.saveConcept(concept);
-    await repository.saveTab(ConceptTab(
-      id: 'poses',
-      conceptId: concept.id,
-      name: 'Poses',
-      order: 0,
-    ));
     await repository.addReference(ConceptReference(
       id: 'action-reference',
       conceptId: concept.id,
@@ -547,44 +540,10 @@ void main() {
     await tester.drag(
         find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
     await tester.pumpAndSettle();
-
-    await tester.tap(
-        find.byKey(const Key('concept-reference-actions-action-reference')));
-    await tester.pumpAndSettle();
-    await tester.tap(
-        find.byKey(const Key('assign-reference-action-reference-to-poses')));
-    await tester.pumpAndSettle();
-    expect((await repository.getReferences(concept.id)).single.tabId, 'poses');
-    // Assignment is metadata only: All's source/reference still exists.
     expect(
-        (await repository.getReferences(concept.id)).single.photoId, photo.id);
-
-    await tester.drag(
-        find.byKey(const Key('concept-detail-scroll')), const Offset(0, 700));
-    await tester.pumpAndSettle();
-    await tester.drag(
-        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
-    await tester.pumpAndSettle();
-
-    await tester.tap(
-        find.byKey(const Key('concept-reference-actions-action-reference')));
-    await tester.pumpAndSettle();
-    await tester
-        .tap(find.byKey(const Key('add-reference-to-todo-action-reference')));
-    await tester.pumpAndSettle();
-    expect((await repository.getTodos(concept.id)).single.referenceId,
-        'action-reference');
-
-    final restored = await repository.getConcept(concept.id);
-    await tester.pumpWidget(_app(repository, [photo], restored!));
-    await tester.pumpAndSettle();
-    await tester.drag(
-        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('To-do'));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('concept-reference-action-reference')),
-        findsOneWidget);
+      find.byKey(const Key('concept-reference-actions-action-reference')),
+      findsNothing,
+    );
   });
 
   testWidgets('Move and Reframe modes are mutually exclusive and toggle off',
@@ -707,7 +666,7 @@ void main() {
     );
   });
 
-  testWidgets('Move fallback persists only reference tab metadata',
+  testWidgets('Move mode keeps reference cards free of transfer shortcuts',
       (tester) async {
     final repository = InMemoryConceptRepository();
     final concept = _concept();
@@ -729,19 +688,11 @@ void main() {
     await tester.pumpWidget(_app(repository, [photo], concept));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('concept-move-mode')));
-    await tester.drag(
-        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('move-reference-move-reference')));
-    await tester.pumpAndSettle();
-    await tester.tap(
-      find.byKey(const Key('move-reference-move-reference-to-target')),
+    expect(
+      find.byKey(const Key('move-reference-move-reference')),
+      findsNothing,
     );
-    await tester.pumpAndSettle();
-
-    final moved = (await repository.getReferences(concept.id)).single;
-    expect(moved.tabId, 'target');
-    expect(moved.photoId, photo.id);
   });
 
   testWidgets('Move drag auto-scrolls the sticky tab strip at its edge',
@@ -790,7 +741,7 @@ void main() {
     await gesture.up();
   });
 
-  testWidgets('Move fallback searches and selects an off-screen named tab',
+  testWidgets('Move mode does not introduce an extra tab-search popover',
       (tester) async {
     final repository = InMemoryConceptRepository();
     final concept = _concept();
@@ -813,25 +764,8 @@ void main() {
     await tester.pumpWidget(_app(repository, [photo], concept));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('concept-move-mode')));
-    await tester.drag(
-        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
     await tester.pumpAndSettle();
-    await tester.tap(
-      find.byKey(const Key('move-reference-search-move-reference')),
-    );
-    await tester.pumpAndSettle();
-    await tester.enterText(
-      find.byKey(const Key('move-to-tab-search')),
-      'wardrobe',
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('Wardrobe details'), findsOneWidget);
-    await tester.tap(find.byKey(
-      const Key('move-reference-search-move-reference-to-search-tab-14'),
-    ));
-    await tester.pumpAndSettle();
-    expect((await repository.getReferences(concept.id)).single.tabId,
-        'search-tab-14');
+    expect(find.byKey(const Key('move-to-tab-search')), findsNothing);
   });
 
   testWidgets('Reframe activates inline without changing the source',
@@ -1002,7 +936,7 @@ void main() {
     expect(saved.offsetY, -.3);
   });
 
-  testWidgets('Move to To-do keeps named assignment and is idempotent',
+  testWidgets('To-do has no per-card transfer shortcut in move mode',
       (tester) async {
     final repository = InMemoryConceptRepository();
     final concept = _concept();
@@ -1024,29 +958,14 @@ void main() {
     await tester.pumpWidget(_app(repository, [photo], concept));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('concept-move-mode')));
-    await tester.drag(
-        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
     await tester.pumpAndSettle();
-    await tester
-        .tap(find.byKey(const Key('move-reference-todo-move-reference')));
-    await tester.pumpAndSettle();
-    await tester.tap(
-      find.byKey(const Key('move-reference-todo-move-reference-to-todo')),
-    );
-    await tester.pumpAndSettle();
-    // Repeat through the repository-facing screen action. The invariant is
-    // one Todo relation, while the reference stays in its named tab.
     final reference = (await repository.getReferences(concept.id)).single;
     expect(reference.tabId, 'poses');
-    expect((await repository.getTodos(concept.id)).single.referenceId,
-        reference.id);
-    await repository.addTodo(ConceptTodo(
-      id: 'retry',
-      conceptId: concept.id,
-      referenceId: reference.id,
-      order: 1,
-    ));
-    expect(await repository.getTodos(concept.id), hasLength(1));
+    expect(await repository.getTodos(concept.id), isEmpty);
+    expect(
+      find.byKey(const Key('move-reference-todo-move-reference')),
+      findsNothing,
+    );
   });
 
   testWidgets('Reframe has no modal keyboard editor', (tester) async {
