@@ -10,6 +10,7 @@ import 'package:photographers_reference_app/src/domain/entities/concept.dart';
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 import 'package:photographers_reference_app/src/domain/repositories/concept_repository.dart';
 import 'package:photographers_reference_app/src/presentation/bloc/photo_bloc.dart';
+import 'package:photographers_reference_app/src/presentation/screens/concept_canvas_screen.dart';
 import 'package:photographers_reference_app/src/presentation/screens/photo_viewer_screen.dart';
 import 'package:photographers_reference_app/src/presentation/theme/app_theme.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/concept_cover_image.dart';
@@ -340,6 +341,19 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
     });
   }
 
+  Future<void> _openCanvas(String tabKey) async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => ConceptCanvasScreen(concept: _concept, tabKey: tabKey),
+      ),
+    );
+    if (!mounted) return;
+    final reloaded = _load(_repository!);
+    setState(() {
+      _detail = reloaded;
+    });
+  }
+
   Future<void> _removeReference(ConceptReference reference) async {
     await _repository!.removeReference(reference.id);
     if (!mounted) return;
@@ -421,6 +435,7 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
                 onToggleSelection: _toggleSelection,
                 onMoveReferenceToTarget: _moveReferenceToTarget,
                 onOpenReframe: _openReframe,
+                onOpenCanvas: _openCanvas,
                 tabScrollController: _tabScrollController,
                 tabStripKey: _tabStripKey,
                 onMoveDragUpdate: _autoScrollTabsForDrag,
@@ -470,6 +485,7 @@ class _ConceptScrollView extends StatelessWidget {
     required this.onToggleSelection,
     required this.onMoveReferenceToTarget,
     required this.onOpenReframe,
+    required this.onOpenCanvas,
     required this.tabScrollController,
     required this.tabStripKey,
     required this.onMoveDragUpdate,
@@ -501,6 +517,7 @@ class _ConceptScrollView extends StatelessWidget {
       onMoveReferenceToTarget;
   final Future<void> Function(ConceptReference reference, Photo photo)
       onOpenReframe;
+  final ValueChanged<String> onOpenCanvas;
   final ScrollController tabScrollController;
   final GlobalKey tabStripKey;
   final ValueChanged<Offset> onMoveDragUpdate;
@@ -567,7 +584,10 @@ class _ConceptScrollView extends StatelessWidget {
           sliver: SliverToBoxAdapter(
             child: KeyedSubtree(
               key: const Key('concept-intro'),
-              child: _ConceptIntro(concept: concept),
+              child: _ConceptIntro(
+                concept: concept,
+                onOpenCanvas: () => onOpenCanvas(activeTabKey),
+              ),
             ),
           ),
         ),
@@ -681,9 +701,10 @@ class _ConceptScrollView extends StatelessWidget {
 }
 
 class _ConceptIntro extends StatelessWidget {
-  const _ConceptIntro({required this.concept});
+  const _ConceptIntro({required this.concept, required this.onOpenCanvas});
 
   final Concept concept;
+  final VoidCallback onOpenCanvas;
 
   @override
   Widget build(BuildContext context) {
@@ -741,11 +762,23 @@ class _ConceptIntro extends StatelessWidget {
         const SizedBox(height: 16),
         const ShootMemoReaderCard(),
         const SizedBox(height: 16),
-        Text(
-          'References',
-          style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'References',
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
               ),
+            ),
+            TextButton.icon(
+              key: const Key('concept-open-canvas'),
+              onPressed: onOpenCanvas,
+              icon: const Icon(Icons.dashboard_outlined, size: 18),
+              label: const Text('Canvas'),
+            ),
+          ],
         ),
       ],
     );

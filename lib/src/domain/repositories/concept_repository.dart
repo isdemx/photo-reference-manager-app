@@ -48,6 +48,22 @@ abstract class ConceptRepository {
 
   Future<void> saveCanvasDocument(CanvasDocument document);
   Future<CanvasDocument?> getCanvasDocument(String conceptId, String tabKey);
+
+  /// Creates the per-tab document exactly once even when Add and Draw race.
+  Future<CanvasDocument> getOrCreateCanvasDocument(
+    String conceptId,
+    String tabKey,
+    String documentId,
+  );
+
+  /// Appends a mark against the latest durable document state. This avoids a
+  /// rapid sequence of strokes overwriting one another with stale snapshots.
+  Future<CanvasDocument> appendCanvasStroke(
+    String conceptId,
+    String tabKey,
+    CanvasStroke stroke,
+    String documentId,
+  );
   Future<void> saveCanvasInstance(CanvasInstance instance);
   Future<List<CanvasInstance>> getCanvasInstances(String documentId);
   Future<void> removeCanvasInstance(String instanceId);

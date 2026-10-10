@@ -347,7 +347,8 @@ class CanvasDocument {
     required this.id,
     required this.conceptId,
     required this.tabKey,
-  }) {
+    Iterable<CanvasStroke> strokes = const <CanvasStroke>[],
+  }) : strokes = UnmodifiableListView<CanvasStroke>(List.of(strokes)) {
     _requireId(id, 'id');
     _requireId(conceptId, 'conceptId');
     _requireTabKey(tabKey);
@@ -356,6 +357,49 @@ class CanvasDocument {
   final String id;
   final String conceptId;
   final String tabKey;
+
+  /// Drawing belongs to the tab document, never to the source reference.
+  final UnmodifiableListView<CanvasStroke> strokes;
+
+  CanvasDocument copyWith({Iterable<CanvasStroke>? strokes}) => CanvasDocument(
+        id: id,
+        conceptId: conceptId,
+        tabKey: tabKey,
+        strokes: strokes ?? this.strokes,
+      );
+}
+
+/// A lightweight freehand mark in canvas coordinates. Keeping raw points here
+/// makes the canvas durable without generating a raster asset for every edit.
+class CanvasStroke {
+  CanvasStroke({
+    required this.id,
+    required Iterable<CanvasPoint> points,
+    this.colorArgb = 0xFFECE8DF,
+    this.width = 3,
+  }) : points = UnmodifiableListView<CanvasPoint>(List.of(points)) {
+    _requireId(id, 'id');
+    if (this.points.isEmpty) throw ArgumentError('Canvas stroke needs a point');
+    if (!width.isFinite || width <= 0) {
+      throw ArgumentError.value(width, 'width', 'Must be finite and > 0');
+    }
+  }
+
+  final String id;
+  final UnmodifiableListView<CanvasPoint> points;
+  final int colorArgb;
+  final double width;
+}
+
+class CanvasPoint {
+  CanvasPoint(this.x, this.y) {
+    if (!x.isFinite || !y.isFinite) {
+      throw ArgumentError('Canvas point must be finite');
+    }
+  }
+
+  final double x;
+  final double y;
 }
 
 class CanvasInstance {
@@ -386,6 +430,24 @@ class CanvasInstance {
   final double scale;
   final double rotation;
   final int zIndex;
+
+  CanvasInstance copyWith({
+    double? x,
+    double? y,
+    double? scale,
+    double? rotation,
+    int? zIndex,
+  }) =>
+      CanvasInstance(
+        id: id,
+        documentId: documentId,
+        referenceId: referenceId,
+        x: x ?? this.x,
+        y: y ?? this.y,
+        scale: scale ?? this.scale,
+        rotation: rotation ?? this.rotation,
+        zIndex: zIndex ?? this.zIndex,
+      );
 }
 
 enum ShootMemoBlockType { paragraph, list, image }

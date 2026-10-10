@@ -205,20 +205,54 @@ class CanvasDocumentAdapter extends TypeAdapter<CanvasDocument> {
       id: fields[0] as String,
       conceptId: fields[1] as String,
       tabKey: fields[2] as String,
+      strokes: _readCanvasStrokes(fields[3]),
     );
   }
 
   @override
   void write(BinaryWriter writer, CanvasDocument value) {
     writer
-      ..writeByte(3)
+      ..writeByte(4)
       ..writeByte(0)
       ..write(value.id)
       ..writeByte(1)
       ..write(value.conceptId)
       ..writeByte(2)
-      ..write(value.tabKey);
+      ..write(value.tabKey)
+      ..writeByte(3)
+      ..write(_writeCanvasStrokes(value.strokes));
   }
+}
+
+List<Map<String, Object>> _writeCanvasStrokes(Iterable<CanvasStroke> strokes) =>
+    strokes
+        .map((stroke) => <String, Object>{
+              'id': stroke.id,
+              'color': stroke.colorArgb,
+              'width': stroke.width,
+              'points': stroke.points
+                  .map((point) => <double>[point.x, point.y])
+                  .toList(growable: false),
+            })
+        .toList(growable: false);
+
+List<CanvasStroke> _readCanvasStrokes(dynamic raw) {
+  if (raw is! Iterable) return const <CanvasStroke>[];
+  return raw.map((entry) {
+    final map = Map<Object?, Object?>.from(entry as Map);
+    final rawPoints = map['points'] as Iterable;
+    return CanvasStroke(
+      id: map['id'] as String,
+      colorArgb: map['color'] as int? ?? 0xFFECE8DF,
+      width: (map['width'] as num?)?.toDouble() ?? 3,
+      points: rawPoints.map((rawPoint) {
+        final point = rawPoint as Iterable;
+        final values = point.toList(growable: false);
+        return CanvasPoint(
+            (values[0] as num).toDouble(), (values[1] as num).toDouble());
+      }),
+    );
+  }).toList(growable: false);
 }
 
 class CanvasInstanceAdapter extends TypeAdapter<CanvasInstance> {

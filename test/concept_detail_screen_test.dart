@@ -91,7 +91,7 @@ void main() {
     expect(tabsIndex, greaterThan(introIndex));
 
     await tester.drag(
-        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -1000));
     await tester.pumpAndSettle();
     expect(find.text('All'), findsOneWidget);
     expect(find.text('To-do'), findsOneWidget);
@@ -563,6 +563,101 @@ void main() {
     await tester.tap(reframe);
     await tester.pump();
     expect(tester.widget<IconButton>(reframe).isSelected, isFalse);
+  });
+
+  testWidgets('canvas adds an explicit instance without changing references',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('canvas-photo', path: '/dev/null');
+    final unavailable = _photo('canvas-unavailable');
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'canvas-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'canvas-unavailable-reference',
+      conceptId: concept.id,
+      photoId: unavailable.id,
+      order: 1,
+    ));
+    await tester.pumpWidget(_app(repository, [photo, unavailable], concept));
+    await tester.pumpAndSettle();
+
+    await tester.drag(
+      find.byKey(const Key('concept-detail-scroll')),
+      const Offset(0, -500),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('concept-open-canvas')));
+    await tester.pumpAndSettle();
+    expect(find.text('Canvas · All'), findsOneWidget);
+    expect(await repository.getCanvasDocument(concept.id, ConceptTabKey.all),
+        isNull);
+
+    await tester.tap(find.byKey(const Key('concept-canvas-add')));
+    await tester.pumpAndSettle();
+    expect(find.text(unavailable.fileName), findsNothing);
+    await tester.tap(find.text(photo.fileName));
+    await tester.pumpAndSettle();
+
+    final document =
+        await repository.getCanvasDocument(concept.id, ConceptTabKey.all);
+    expect(document, isNotNull);
+    final instances = await repository.getCanvasInstances(document!.id);
+    expect(instances.single.referenceId, 'canvas-reference');
+    final moveHandle = find.byKey(Key('canvas-move-${instances.single.id}'));
+    final drag = await tester.startGesture(tester.getCenter(moveHandle));
+    await drag.moveBy(const Offset(11, 0));
+    await tester.pump();
+    await drag.moveBy(const Offset(11, 0));
+    await tester.pump();
+    await drag.moveBy(const Offset(11, 0));
+    await tester.pump();
+    await drag.up();
+    await tester.pumpAndSettle();
+    // Incremental local drag state persists its final snapped canvas transform.
+    expect((await repository.getCanvasInstances(document.id)).single.x, 136);
+
+    // Pointer deltas are converted from the InteractiveViewer viewport to the
+    // canvas scene. At 2x, 20 screen pixels are 10 scene units, which rounds
+    // from 136 to 144 on the 8px canvas grid — not a 20-unit jump to 160.
+    final viewer =
+        tester.widget<InteractiveViewer>(find.byType(InteractiveViewer));
+    viewer.transformationController!.value = Matrix4.diagonal3Values(2, 2, 1);
+    await tester.pump();
+    final zoomedHandle = find.byKey(Key('canvas-move-${instances.single.id}'));
+    final zoomedDrag =
+        await tester.startGesture(tester.getCenter(zoomedHandle));
+    await zoomedDrag.moveBy(const Offset(20, 0));
+    await tester.pump();
+    await zoomedDrag.up();
+    await tester.pumpAndSettle();
+    expect((await repository.getCanvasInstances(document.id)).single.x, 144);
+
+    // Canvas controls update the local transform before their serialized
+    // writes. Two quick taps must therefore compose instead of both saving
+    // the same stale 1.0 scale.
+    final instanceFinder =
+        find.byKey(Key('canvas-instance-${instances.single.id}'));
+    final scaleUp = find.descendant(
+      of: instanceFinder,
+      matching: find.byIcon(Icons.add),
+    );
+    await tester.tap(scaleUp);
+    await tester.tap(scaleUp);
+    await tester.pumpAndSettle();
+    expect((await repository.getCanvasInstances(document.id)).single.scale,
+        closeTo(1.2, .0001));
+    // The source link survives canvas use and remains a regular reference.
+    expect(
+      (await repository.getReferences(concept.id)).map((item) => item.photoId),
+      containsAll([photo.id, unavailable.id]),
+    );
   });
 
   testWidgets('Move fallback persists only reference tab metadata',

@@ -248,6 +248,112 @@ void main() {
       expect((await repository.getReferences('concept-1')).single.id, 'ref-1');
     });
 
+    test('canvas drawing is durable tab-owned state, not source state',
+        () async {
+      final repository = InMemoryConceptRepository();
+      await repository.saveConcept(concept('concept-1'));
+      await repository.addReference(reference());
+      final document = CanvasDocument(
+        id: 'canvas-1',
+        conceptId: 'concept-1',
+        tabKey: ConceptTabKey.all,
+      );
+      await repository.saveCanvasDocument(document);
+      await repository.saveCanvasDocument(document.copyWith(strokes: [
+        CanvasStroke(
+          id: 'stroke-1',
+          points: [CanvasPoint(10, 12), CanvasPoint(30, 48)],
+        ),
+      ]));
+
+      final stored = await repository.getCanvasDocument(
+        'concept-1',
+        ConceptTabKey.all,
+      );
+      expect(stored!.strokes.single.points.last.x, 30);
+      expect(
+          (await repository.getReferences('concept-1')).single.frame.scale, 1);
+    });
+
+    test('rapid strokes atomically create one document and retain every mark',
+        () async {
+      final repository = InMemoryConceptRepository();
+      await repository.saveConcept(concept('concept-1'));
+      await Future.wait([
+        repository.appendCanvasStroke(
+          'concept-1',
+          ConceptTabKey.all,
+          CanvasStroke(id: 'one', points: [CanvasPoint(1, 1)]),
+          'first-document-id',
+        ),
+        repository.appendCanvasStroke(
+          'concept-1',
+          ConceptTabKey.all,
+          CanvasStroke(id: 'two', points: [CanvasPoint(2, 2)]),
+          'second-document-id',
+        ),
+      ]);
+      final document =
+          await repository.getCanvasDocument('concept-1', ConceptTabKey.all);
+      expect(document?.strokes.map((stroke) => stroke.id), ['one', 'two']);
+      expect(document?.id, 'first-document-id');
+    });
+
+    test('All, named and To-do canvases remain independent', () async {
+      final repository = InMemoryConceptRepository();
+      await repository.saveConcept(concept('concept-1'));
+      await repository.saveTab(ConceptTab(
+          id: 'poses', conceptId: 'concept-1', name: 'Poses', order: 0));
+      await repository.addReference(reference(id: 'all-ref'));
+      await repository.addReference(
+          reference(id: 'poses-ref', photoId: 'poses-photo', tabId: 'poses'));
+      await repository.addTodo(ConceptTodo(
+          id: 'todo',
+          conceptId: 'concept-1',
+          referenceId: 'all-ref',
+          order: 0));
+      final all = await repository.getOrCreateCanvasDocument(
+          'concept-1', ConceptTabKey.all, 'all');
+      final named = await repository.getOrCreateCanvasDocument(
+          'concept-1', ConceptTabKey.named('poses'), 'named');
+      final todo = await repository.getOrCreateCanvasDocument(
+          'concept-1', ConceptTabKey.todo, 'todo');
+      await repository.saveCanvasInstance(CanvasInstance(
+          id: 'all-i',
+          documentId: all.id,
+          referenceId: 'all-ref',
+          x: 1,
+          y: 1,
+          scale: 1,
+          rotation: 0,
+          zIndex: 0));
+      await repository.saveCanvasInstance(CanvasInstance(
+          id: 'named-i',
+          documentId: named.id,
+          referenceId: 'poses-ref',
+          x: 1,
+          y: 1,
+          scale: 1,
+          rotation: 0,
+          zIndex: 0));
+      await repository.saveCanvasInstance(CanvasInstance(
+          id: 'todo-i',
+          documentId: todo.id,
+          referenceId: 'all-ref',
+          x: 1,
+          y: 1,
+          scale: 1,
+          rotation: 0,
+          zIndex: 0));
+      await repository.removeCanvasInstance('all-i');
+      expect(await repository.getCanvasInstances(all.id), isEmpty);
+      expect(
+          (await repository.getCanvasInstances(named.id)).single.id, 'named-i');
+      expect(
+          (await repository.getCanvasInstances(todo.id)).single.id, 'todo-i');
+      expect((await repository.getReferences('concept-1')).length, 2);
+    });
+
     test('canvas source matrix enforces All, named tab, and To-do membership',
         () async {
       final repository = InMemoryConceptRepository();

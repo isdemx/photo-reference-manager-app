@@ -414,6 +414,12 @@ void main() {
         id: 'canvas-aggregate',
         conceptId: concept.id,
         tabKey: ConceptTabKey.named('tab-pose'),
+        strokes: [
+          CanvasStroke(
+            id: 'stroke-aggregate',
+            points: [CanvasPoint(1.5, 2), CanvasPoint(3, 4.5)],
+          ),
+        ],
       );
       await repository.saveCanvasDocument(canvas);
       await repository.saveCanvasInstance(CanvasInstance(
@@ -444,7 +450,33 @@ void main() {
         ConceptTabKey.named('tab-pose'),
       );
       expect(persistedCanvas?.id, canvas.id);
+      expect(persistedCanvas?.strokes.single.points.last.y, 4.5);
       expect((await reopened.getCanvasInstances(canvas.id)).single.zIndex, 4);
+    });
+
+    test('concurrent canvas strokes retain all marks in one document',
+        () async {
+      final repository = _repository(documents);
+      final concept = _concept('concept-canvas-strokes');
+      await repository.saveConcept(concept);
+      await Future.wait([
+        repository.appendCanvasStroke(
+          concept.id,
+          ConceptTabKey.all,
+          CanvasStroke(id: 'first', points: [CanvasPoint(1, 1)]),
+          'canvas-first',
+        ),
+        repository.appendCanvasStroke(
+          concept.id,
+          ConceptTabKey.all,
+          CanvasStroke(id: 'second', points: [CanvasPoint(2, 2)]),
+          'canvas-second',
+        ),
+      ]);
+      final document =
+          await repository.getCanvasDocument(concept.id, ConceptTabKey.all);
+      expect(document?.id, 'canvas-first');
+      expect(document?.strokes.map((stroke) => stroke.id), ['first', 'second']);
     });
 
     test('managed asset ID must match its owned filename and cleanup is scoped',

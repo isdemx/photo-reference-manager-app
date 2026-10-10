@@ -64,6 +64,7 @@ class HiveConceptRepository
   final Set<String> _knownAvailablePhotoIds = <String>{};
   final Set<String> _unavailablePhotoIds = <String>{};
   Future<void> _memoMutationTail = Future<void>.value();
+  Future<void> _canvasMutationTail = Future<void>.value();
   static const String _memoKey = 'global';
   static const String _photoDeletionIntentPrefix = 'photo_deletion_intent:';
   static const String _memoAssetCleanupIntentPrefix =
@@ -535,6 +536,44 @@ class HiveConceptRepository
   }
 
   @override
+  Future<CanvasDocument> getOrCreateCanvasDocument(
+    String conceptId,
+    String tabKey,
+    String documentId,
+  ) =>
+      _serializeCanvasMutation(() async {
+        final existing = await getCanvasDocument(conceptId, tabKey);
+        if (existing != null) return existing;
+        final created = CanvasDocument(
+          id: documentId,
+          conceptId: conceptId,
+          tabKey: tabKey,
+        );
+        await saveCanvasDocument(created);
+        return created;
+      });
+
+  @override
+  Future<CanvasDocument> appendCanvasStroke(
+    String conceptId,
+    String tabKey,
+    CanvasStroke stroke,
+    String documentId,
+  ) =>
+      _serializeCanvasMutation(() async {
+        final document = await getCanvasDocument(conceptId, tabKey) ??
+            CanvasDocument(
+              id: documentId,
+              conceptId: conceptId,
+              tabKey: tabKey,
+            );
+        final updated =
+            document.copyWith(strokes: [...document.strokes, stroke]);
+        await saveCanvasDocument(updated);
+        return updated;
+      });
+
+  @override
   Future<void> saveCanvasInstance(CanvasInstance instance) async {
     final document = documents.get(instance.documentId);
     if (document == null) throw StateError('Unknown canvas document');
@@ -554,6 +593,12 @@ class HiveConceptRepository
   @override
   Future<void> removeCanvasInstance(String instanceId) =>
       instances.delete(instanceId);
+
+  Future<T> _serializeCanvasMutation<T>(Future<T> Function() action) {
+    final result = _canvasMutationTail.then((_) => action());
+    _canvasMutationTail = result.then<void>((_) {}, onError: (_, __) {});
+    return result;
+  }
 
   @override
   Future<ShootMemo> getShootMemo() async =>

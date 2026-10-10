@@ -21,6 +21,7 @@ class InMemoryConceptRepository implements ConceptRepository {
   ShootMemo _memo = ShootMemo(blocks: const <ShootMemoBlock>[]);
   final StreamController<ShootMemo> _memoChanges =
       StreamController<ShootMemo>.broadcast();
+  Future<void> _canvasMutationTail = Future<void>.value();
 
   @override
   Future<void> saveConcept(Concept concept) async {
@@ -369,6 +370,44 @@ class InMemoryConceptRepository implements ConceptRepository {
   }
 
   @override
+  Future<CanvasDocument> getOrCreateCanvasDocument(
+    String conceptId,
+    String tabKey,
+    String documentId,
+  ) =>
+      _serializeCanvasMutation(() async {
+        final existing = await getCanvasDocument(conceptId, tabKey);
+        if (existing != null) return existing;
+        final document = CanvasDocument(
+          id: documentId,
+          conceptId: conceptId,
+          tabKey: tabKey,
+        );
+        await saveCanvasDocument(document);
+        return document;
+      });
+
+  @override
+  Future<CanvasDocument> appendCanvasStroke(
+    String conceptId,
+    String tabKey,
+    CanvasStroke stroke,
+    String documentId,
+  ) =>
+      _serializeCanvasMutation(() async {
+        final document = await getCanvasDocument(conceptId, tabKey) ??
+            CanvasDocument(
+              id: documentId,
+              conceptId: conceptId,
+              tabKey: tabKey,
+            );
+        final updated =
+            document.copyWith(strokes: [...document.strokes, stroke]);
+        await saveCanvasDocument(updated);
+        return updated;
+      });
+
+  @override
   Future<void> saveCanvasInstance(CanvasInstance instance) async {
     final document = _documents[instance.documentId];
     if (document == null) throw StateError('Unknown canvas document');
@@ -388,6 +427,12 @@ class InMemoryConceptRepository implements ConceptRepository {
   @override
   Future<void> removeCanvasInstance(String instanceId) async {
     _instances.remove(instanceId);
+  }
+
+  Future<T> _serializeCanvasMutation<T>(Future<T> Function() action) {
+    final result = _canvasMutationTail.then((_) => action());
+    _canvasMutationTail = result.then<void>((_) {}, onError: (_, __) {});
+    return result;
   }
 
   @override
