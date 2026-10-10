@@ -1,0 +1,46 @@
+import 'package:photographers_reference_app/src/domain/entities/concept.dart';
+
+/// Persistence-neutral Concept aggregate API. C03 supplies Hive storage;
+/// this contract deliberately has no Hive Box or adapter dependency.
+abstract class ConceptRepository {
+  Future<void> saveConcept(Concept concept);
+  Future<Concept?> getConcept(String conceptId);
+  Future<List<Concept>> getConcepts();
+  Future<void> deleteConcept(String conceptId);
+  Future<void> setManualCover(String conceptId, ConceptCover cover);
+  Future<ResolvedConceptCover> getResolvedCover(String conceptId);
+
+  /// The Photo store reports source availability without Concept ever owning
+  /// or mutating a Photo record.
+  Future<void> reportPhotoAvailability(String photoId, bool isAvailable);
+
+  /// Adding an already-linked photo returns its existing reference unchanged.
+  Future<ConceptReference> addReference(ConceptReference reference);
+  Future<List<ConceptReference>> getReferences(String conceptId);
+  Future<void> updateReference(ConceptReference reference);
+  Future<void> removeReference(String referenceId);
+  Future<void> assignReferenceToTab(String referenceId, String? tabId);
+  Future<void> markPhotoOrphaned(String photoId, DateTime orphanedAt);
+  Future<void> replaceOrphanReferencePhoto(String referenceId, String photoId);
+
+  Future<void> saveTab(ConceptTab tab);
+  Future<List<ConceptTab>> getTabs(String conceptId);
+  Future<void> deleteTab(String tabId);
+
+  /// Creates only one checklist relation for a reference, even after retry.
+  Future<ConceptTodo> addTodo(ConceptTodo todo);
+  Future<List<ConceptTodo>> getTodos(String conceptId);
+  Future<void> updateTodo(ConceptTodo todo);
+
+  Future<void> saveCanvasDocument(CanvasDocument document);
+  Future<CanvasDocument?> getCanvasDocument(String conceptId, String tabKey);
+  Future<void> saveCanvasInstance(CanvasInstance instance);
+  Future<List<CanvasInstance>> getCanvasInstances(String documentId);
+  Future<void> removeCanvasInstance(String instanceId);
+
+  Future<ShootMemo> getShootMemo();
+  Future<void> saveShootMemo(ShootMemo memo);
+  Future<void> saveManagedMediaAsset(ManagedMediaAsset asset);
+  Future<List<ManagedMediaAsset>> getManagedMediaAssets();
+  Future<void> deleteManagedMediaAsset(String assetId);
+}

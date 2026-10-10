@@ -1,0 +1,491 @@
+import 'dart:collection';
+
+import 'package:photographers_reference_app/src/storage/concept_storage_contract.dart';
+
+/// A shoot-planning document. It deliberately has no relationship to
+/// [Photo.folderIds]: a Concept is not a Folder, Category, or Collage.
+class Concept {
+  Concept({
+    required this.id,
+    required this.title,
+    this.shortBrief = '',
+    this.shootNotes = '',
+    ConceptCover? cover,
+    DateTime? shootDate,
+    this.location,
+    required this.createdAt,
+    required this.updatedAt,
+    this.lastActiveTabKey = ConceptTabKey.all,
+  })  : cover = cover ?? const ConceptCover.auto(),
+        shootDate = shootDate == null
+            ? null
+            : DateTime(shootDate.year, shootDate.month, shootDate.day) {
+    _requireId(id, 'id');
+    _requireText(title, 'title');
+    _requireTabKey(lastActiveTabKey);
+  }
+
+  final String id;
+  final String title;
+  final String shortBrief;
+  final String shootNotes;
+  final ConceptCover cover;
+
+  /// A local calendar date. Time and timezone are intentionally discarded.
+  final DateTime? shootDate;
+  final String? location;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+  final String lastActiveTabKey;
+
+  Concept copyWith({
+    String? title,
+    String? shortBrief,
+    String? shootNotes,
+    ConceptCover? cover,
+    DateTime? shootDate,
+    bool clearShootDate = false,
+    String? location,
+    bool clearLocation = false,
+    DateTime? updatedAt,
+    String? lastActiveTabKey,
+  }) {
+    return Concept(
+      id: id,
+      title: title ?? this.title,
+      shortBrief: shortBrief ?? this.shortBrief,
+      shootNotes: shootNotes ?? this.shootNotes,
+      cover: cover ?? this.cover,
+      shootDate: clearShootDate ? null : (shootDate ?? this.shootDate),
+      location: clearLocation ? null : (location ?? this.location),
+      createdAt: createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+      lastActiveTabKey: lastActiveTabKey ?? this.lastActiveTabKey,
+    );
+  }
+}
+
+enum ConceptCoverMode { auto, manual }
+
+enum ConceptCoverSource { conceptReference, photo, managedMedia }
+
+class ConceptCover {
+  const ConceptCover.auto()
+      : mode = ConceptCoverMode.auto,
+        source = null,
+        sourceId = null;
+
+  factory ConceptCover.manual({
+    required ConceptCoverSource source,
+    required String sourceId,
+  }) {
+    _requireId(sourceId, 'sourceId');
+    return ConceptCover._manual(source: source, sourceId: sourceId);
+  }
+
+  const ConceptCover._manual({required this.source, required this.sourceId})
+      : mode = ConceptCoverMode.manual;
+
+  final ConceptCoverMode mode;
+  final ConceptCoverSource? source;
+  final String? sourceId;
+}
+
+/// The current usable cover after applying manual-cover availability and the
+/// automatic first-reference fallback. `none` represents the neutral artwork.
+class ResolvedConceptCover {
+  const ResolvedConceptCover({required this.source, required this.sourceId})
+      : usesNeutralPlaceholder = false;
+
+  const ResolvedConceptCover.none()
+      : source = null,
+        sourceId = null,
+        usesNeutralPlaceholder = true;
+
+  final ConceptCoverSource? source;
+  final String? sourceId;
+  final bool usesNeutralPlaceholder;
+}
+
+/// A reference is an independent link to an original [Photo]. It stores only
+/// presentation metadata; manipulating it can never mutate the source photo.
+class ConceptReference {
+  ConceptReference({
+    required this.id,
+    required this.conceptId,
+    required this.photoId,
+    this.tabId,
+    required this.order,
+    NormalizedFrame? frame,
+    this.note,
+    this.orphanedAt,
+  }) : frame = frame ?? NormalizedFrame.identity() {
+    _requireId(id, 'id');
+    _requireId(conceptId, 'conceptId');
+    _requireId(photoId, 'photoId');
+    if (order < 0) throw ArgumentError.value(order, 'order', 'Must be >= 0');
+  }
+
+  final String id;
+  final String conceptId;
+  final String photoId;
+  final String? tabId;
+  final int order;
+  final NormalizedFrame frame;
+  final String? note;
+
+  /// Null while the original is available. A missing Photo becomes a
+  /// placeholder instead of invalidating Concept history or deleting it.
+  final DateTime? orphanedAt;
+
+  bool get isOrphaned => orphanedAt != null;
+
+  ConceptReference copyWith({
+    String? tabId,
+    bool clearTabId = false,
+    int? order,
+    NormalizedFrame? frame,
+    String? note,
+    bool clearNote = false,
+    DateTime? orphanedAt,
+    bool clearOrphanedAt = false,
+  }) {
+    return ConceptReference(
+      id: id,
+      conceptId: conceptId,
+      photoId: photoId,
+      tabId: clearTabId ? null : (tabId ?? this.tabId),
+      order: order ?? this.order,
+      frame: frame ?? this.frame,
+      note: clearNote ? null : (note ?? this.note),
+      orphanedAt: clearOrphanedAt ? null : (orphanedAt ?? this.orphanedAt),
+    );
+  }
+}
+
+/// Reframe values are fractions of the source image and therefore survive a
+/// change of thumbnail size or device pixel density.
+///
+/// `crop*` is a non-empty rectangle in the source-coordinate domain `[0, 1]`.
+/// `scale` is the magnification relative to that crop fitted to the card, so
+/// it cannot zoom out below `1`. `offsetX/Y` are fractions of the remaining
+/// pan travel: `-1` and `1` are the two legal extremes and `0` is centred.
+class NormalizedFrame {
+  NormalizedFrame({
+    required this.cropLeft,
+    required this.cropTop,
+    required this.cropRight,
+    required this.cropBottom,
+    required this.scale,
+    required this.offsetX,
+    required this.offsetY,
+  }) {
+    _validate(
+      cropLeft: cropLeft,
+      cropTop: cropTop,
+      cropRight: cropRight,
+      cropBottom: cropBottom,
+      scale: scale,
+      offsetX: offsetX,
+      offsetY: offsetY,
+    );
+  }
+
+  NormalizedFrame.identity()
+      : cropLeft = 0,
+        cropTop = 0,
+        cropRight = 1,
+        cropBottom = 1,
+        scale = 1,
+        offsetX = 0,
+        offsetY = 0;
+
+  final double cropLeft;
+  final double cropTop;
+  final double cropRight;
+  final double cropBottom;
+  final double scale;
+  final double offsetX;
+  final double offsetY;
+
+  factory NormalizedFrame.validated({
+    required double cropLeft,
+    required double cropTop,
+    required double cropRight,
+    required double cropBottom,
+    required double scale,
+    required double offsetX,
+    required double offsetY,
+  }) {
+    _validate(
+      cropLeft: cropLeft,
+      cropTop: cropTop,
+      cropRight: cropRight,
+      cropBottom: cropBottom,
+      scale: scale,
+      offsetX: offsetX,
+      offsetY: offsetY,
+    );
+    return NormalizedFrame(
+      cropLeft: cropLeft,
+      cropTop: cropTop,
+      cropRight: cropRight,
+      cropBottom: cropBottom,
+      scale: scale,
+      offsetX: offsetX,
+      offsetY: offsetY,
+    );
+  }
+
+  static void _validate({
+    required double cropLeft,
+    required double cropTop,
+    required double cropRight,
+    required double cropBottom,
+    required double scale,
+    required double offsetX,
+    required double offsetY,
+  }) {
+    final values = <double>[
+      cropLeft,
+      cropTop,
+      cropRight,
+      cropBottom,
+      scale,
+      offsetX,
+      offsetY,
+    ];
+    if (values.any((value) => !value.isFinite) ||
+        cropLeft < 0 ||
+        cropTop < 0 ||
+        cropRight > 1 ||
+        cropBottom > 1 ||
+        cropLeft >= cropRight ||
+        cropTop >= cropBottom ||
+        scale < 1 ||
+        offsetX < -1 ||
+        offsetX > 1 ||
+        offsetY < -1 ||
+        offsetY > 1) {
+      throw ArgumentError('Invalid normalized frame');
+    }
+  }
+}
+
+/// Only user-created tabs have persisted IDs. All and To-do are virtual keys.
+class ConceptTab {
+  ConceptTab({
+    required this.id,
+    required this.conceptId,
+    required this.name,
+    required this.order,
+  }) {
+    _requireId(id, 'id');
+    _requireId(conceptId, 'conceptId');
+    _requireText(name, 'name');
+    if (order < 0) throw ArgumentError.value(order, 'order', 'Must be >= 0');
+  }
+
+  final String id;
+  final String conceptId;
+  final String name;
+  final int order;
+}
+
+abstract final class ConceptTabKey {
+  static const String all = 'all';
+  static const String todo = 'todo';
+
+  static String named(String tabId) {
+    _requireId(tabId, 'tabId');
+    return 'tab:$tabId';
+  }
+
+  static bool isSystem(String key) => key == all || key == todo;
+}
+
+class ConceptTodo {
+  ConceptTodo({
+    required this.id,
+    required this.conceptId,
+    required this.referenceId,
+    required this.order,
+    this.isDone = false,
+    this.completedAt,
+  }) {
+    _requireId(id, 'id');
+    _requireId(conceptId, 'conceptId');
+    _requireId(referenceId, 'referenceId');
+    if (order < 0) throw ArgumentError.value(order, 'order', 'Must be >= 0');
+    if (!isDone && completedAt != null) {
+      throw ArgumentError('An unfinished To-do cannot have completedAt');
+    }
+  }
+
+  final String id;
+  final String conceptId;
+  final String referenceId;
+  final int order;
+  final bool isDone;
+  final DateTime? completedAt;
+
+  ConceptTodo copyWith({bool? isDone, DateTime? completedAt}) {
+    final nextIsDone = isDone ?? this.isDone;
+    return ConceptTodo(
+      id: id,
+      conceptId: conceptId,
+      referenceId: referenceId,
+      order: order,
+      isDone: nextIsDone,
+      completedAt: nextIsDone ? (completedAt ?? this.completedAt) : null,
+    );
+  }
+}
+
+class CanvasDocument {
+  CanvasDocument({
+    required this.id,
+    required this.conceptId,
+    required this.tabKey,
+  }) {
+    _requireId(id, 'id');
+    _requireId(conceptId, 'conceptId');
+    _requireTabKey(tabKey);
+  }
+
+  final String id;
+  final String conceptId;
+  final String tabKey;
+}
+
+class CanvasInstance {
+  CanvasInstance({
+    required this.id,
+    required this.documentId,
+    required this.referenceId,
+    required this.x,
+    required this.y,
+    required this.scale,
+    required this.rotation,
+    required this.zIndex,
+  }) {
+    _requireId(id, 'id');
+    _requireId(documentId, 'documentId');
+    _requireId(referenceId, 'referenceId');
+    if (!x.isFinite || !y.isFinite || !scale.isFinite || !rotation.isFinite) {
+      throw ArgumentError('Canvas transform must be finite');
+    }
+    if (scale <= 0) throw ArgumentError.value(scale, 'scale', 'Must be > 0');
+  }
+
+  final String id;
+  final String documentId;
+  final String referenceId;
+  final double x;
+  final double y;
+  final double scale;
+  final double rotation;
+  final int zIndex;
+}
+
+enum ShootMemoBlockType { paragraph, list, image }
+
+class ShootMemoBlock {
+  ShootMemoBlock.paragraph(
+      {required this.id, required this.text, this.bold = false})
+      : type = ShootMemoBlockType.paragraph,
+        imageSource = null {
+    _requireId(id, 'id');
+  }
+
+  ShootMemoBlock.list({required this.id, required this.text, this.bold = false})
+      : type = ShootMemoBlockType.list,
+        imageSource = null {
+    _requireId(id, 'id');
+  }
+
+  ShootMemoBlock.image({required this.id, required this.imageSource})
+      : type = ShootMemoBlockType.image,
+        text = '',
+        bold = false {
+    _requireId(id, 'id');
+  }
+
+  final String id;
+  final ShootMemoBlockType type;
+  final String text;
+  final bool bold;
+  final MemoImageSource? imageSource;
+}
+
+enum MemoImageSourceType { photo, managedMedia }
+
+class MemoImageSource {
+  MemoImageSource({required this.type, required this.sourceId}) {
+    _requireId(sourceId, 'sourceId');
+  }
+
+  final MemoImageSourceType type;
+  final String sourceId;
+}
+
+class ShootMemo {
+  ShootMemo({required Iterable<ShootMemoBlock> blocks})
+      : blocks = UnmodifiableListView<ShootMemoBlock>(List.of(blocks)) {
+    final ids = this.blocks.map((block) => block.id).toSet();
+    if (ids.length != this.blocks.length) {
+      throw ArgumentError('Shoot memo block IDs must be unique');
+    }
+  }
+
+  final UnmodifiableListView<ShootMemoBlock> blocks;
+}
+
+enum ManagedMediaOwner { conceptCover, shootMemo }
+
+class ManagedMediaAsset {
+  /// The one Shoot memo is global, so its owned media has one fixed owner ID.
+  static const String globalShootMemoOwnerId = 'global';
+
+  ManagedMediaAsset({
+    required this.id,
+    required this.owner,
+    required this.ownerId,
+    required this.relativePath,
+    required this.createdAt,
+  }) {
+    _requireId(id, 'id');
+    _requireId(ownerId, 'ownerId');
+    if (!ManagedMediaLayout.isOwnedRelativePath(relativePath)) {
+      throw ArgumentError.value(relativePath, 'relativePath', 'Unsafe path');
+    }
+    final expectedOwner = owner == ManagedMediaOwner.conceptCover
+        ? ManagedMediaLayout.conceptCoverOwner
+        : ManagedMediaLayout.shootMemoOwner;
+    final pathParts = relativePath.split('/');
+    if (pathParts[2] != expectedOwner || pathParts[3] != ownerId) {
+      throw ArgumentError('Asset path owner and record owner must match');
+    }
+  }
+
+  final String id;
+  final ManagedMediaOwner owner;
+  final String ownerId;
+  final String relativePath;
+  final DateTime createdAt;
+}
+
+void _requireId(String value, String name) {
+  if (value.trim().isEmpty) {
+    throw ArgumentError.value(value, name, 'Must not be blank');
+  }
+}
+
+void _requireText(String value, String name) => _requireId(value, name);
+
+void _requireTabKey(String value) {
+  if (value == ConceptTabKey.all || value == ConceptTabKey.todo) return;
+  if (!value.startsWith('tab:') || value.length == 4) {
+    throw ArgumentError.value(value, 'tabKey', 'Invalid Concept tab key');
+  }
+}
