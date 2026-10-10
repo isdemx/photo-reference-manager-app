@@ -313,6 +313,7 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
   bool _referenceHasBeenEnabled = false;
   bool _holdReferenceHidden = false;
   double _referenceOpacity = 0;
+  double _referenceFit = 0;
   bool _referenceFlipped = false;
   bool _portraitGuide = false;
   late CameraOverlayTransform _referenceTransform;
@@ -358,6 +359,7 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
       _referenceEnabled = false;
       _referenceHasBeenEnabled = false;
       _referenceOpacity = 0;
+      _referenceFit = 0;
       _loadReferenceImage();
     }
   }
@@ -754,14 +756,21 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
   }
 
   void _openFormatPicker() {
+    const formats = <FilmWindowFormat>[
+      FilmWindowFormat.format135,
+      FilmWindowFormat.format16x9,
+      FilmWindowFormat.format16x10,
+      FilmWindowFormat.format1x1,
+      FilmWindowFormat.format4x5,
+      FilmWindowFormat.format6x7,
+    ];
     showModalBottomSheet<void>(
       context: context,
       builder: (sheetContext) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            for (final format in FilmWindowFormat.values
-                .where((format) => format != FilmWindowFormat.custom))
+            for (final format in formats)
               ListTile(
                 title: Text(format.label),
                 subtitle: format == FilmWindowFormat.custom
@@ -816,72 +825,123 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
             Positioned.fill(
               child: LayoutBuilder(
                 builder: (context, constraints) {
+                  const topClearance = 72.0;
+                  const lensRackHeight = 60.0;
+                  const shutterClearance = 86.0;
+                  const referenceReserve = 190.0;
                   final guide = fittedFilmWindow(
                     availableWidth: constraints.maxWidth - 32,
-                    availableHeight:
-                        constraints.maxHeight - (hasReference ? 332 : 202),
+                    availableHeight: constraints.maxHeight -
+                        topClearance -
+                        lensRackHeight -
+                        shutterClearance -
+                        (hasReference ? referenceReserve : 12),
                     aspectRatio: aspectRatio,
                   );
-                  return Center(
-                    child: SizedBox(
-                      width: guide.width,
-                      height: guide.height,
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          DecoratedBox(
-                            decoration: BoxDecoration(
-                              border: Border.all(
-                                color: Colors.white.withValues(alpha: .88),
-                                width: 1.5,
+                  final guideLeft = (constraints.maxWidth - guide.width) / 2;
+                  final guideTop = topClearance;
+                  final lensTop = guideTop + guide.height + 9;
+                  final referenceTop = lensTop + lensRackHeight + 8;
+                  return Stack(
+                    children: [
+                      Positioned(
+                        left: guideLeft,
+                        top: guideTop,
+                        width: guide.width,
+                        height: guide.height,
+                        child: SizedBox(
+                          width: guide.width,
+                          height: guide.height,
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              DecoratedBox(
+                                decoration: BoxDecoration(
+                                  border: Border.all(
+                                    color: Colors.white.withValues(alpha: .88),
+                                    width: 1.5,
+                                  ),
+                                ),
+                                child: _CameraReferencePreviewSurface(
+                                  livePreview: widget.session.buildPreview(),
+                                  frozenStill: _frozenStill,
+                                  referenceImage: _referenceImage,
+                                  referenceFrame:
+                                      widget.referenceContext?.initialFrame,
+                                  referenceEnabled: _referenceEnabled,
+                                  referenceTemporarilyHidden:
+                                      _holdReferenceHidden,
+                                  referenceOpacity: _referenceOpacity,
+                                  referenceFit: _referenceFit,
+                                  referenceFlipped: _referenceFlipped,
+                                  referenceTransform: _referenceTransform,
+                                  sharedFrozenTransform: _frozenTransform,
+                                  frozen: frozen,
+                                  onScaleStart: _onFrozenScaleStart,
+                                  onScaleUpdate: _onFrozenScaleUpdate,
+                                  onHoldStart: () {
+                                    if (_referenceEnabled) {
+                                      setState(
+                                          () => _holdReferenceHidden = true);
+                                    }
+                                  },
+                                  onHoldEnd: () {
+                                    if (_holdReferenceHidden) {
+                                      setState(
+                                          () => _holdReferenceHidden = false);
+                                    }
+                                  },
+                                ),
                               ),
-                            ),
-                            child: _CameraReferencePreviewSurface(
-                              livePreview: widget.session.buildPreview(),
-                              frozenStill: _frozenStill,
-                              referenceImage: _referenceImage,
-                              referenceFrame:
-                                  widget.referenceContext?.initialFrame,
-                              referenceEnabled: _referenceEnabled,
-                              referenceTemporarilyHidden: _holdReferenceHidden,
-                              referenceOpacity: _referenceOpacity,
-                              referenceFlipped: _referenceFlipped,
-                              referenceTransform: _referenceTransform,
-                              sharedFrozenTransform: _frozenTransform,
-                              frozen: frozen,
-                              onScaleStart: _onFrozenScaleStart,
-                              onScaleUpdate: _onFrozenScaleUpdate,
-                              onHoldStart: () {
-                                if (_referenceEnabled) {
-                                  setState(() => _holdReferenceHidden = true);
-                                }
-                              },
-                              onHoldEnd: () {
-                                if (_holdReferenceHidden) {
-                                  setState(() => _holdReferenceHidden = false);
-                                }
-                              },
-                            ),
+                            ],
                           ),
-                          Positioned(
-                            left: 10,
-                            right: 10,
-                            bottom: 10,
-                            child: _ViewfinderControls(
-                              capability: capability,
-                              modules: widget.modules,
-                              onSelectModule: widget.onSelectModule,
-                              preferencesReady: _preferencesReady,
-                              focalLengths: _displayLenses,
-                              selectedFocalLength: _preferences.selectedLensMm,
-                              onSelectLens: _selectLens,
-                              onAddLens: _addCustomLens,
-                              onManageLenses: _manageLensRack,
-                            ),
-                          ),
-                        ],
+                        ),
                       ),
-                    ),
+                      Positioned(
+                        left: 16,
+                        right: 16,
+                        top: lensTop,
+                        height: lensRackHeight,
+                        child: _ViewfinderControls(
+                          capability: capability,
+                          modules: widget.modules,
+                          onSelectModule: widget.onSelectModule,
+                          preferencesReady: _preferencesReady,
+                          focalLengths: _displayLenses,
+                          selectedFocalLength: _preferences.selectedLensMm,
+                          onSelectLens: _selectLens,
+                          onAddLens: _addCustomLens,
+                          onManageLenses: _manageLensRack,
+                        ),
+                      ),
+                      if (hasReference)
+                        Positioned(
+                          left: 16,
+                          right: 16,
+                          top: referenceTop,
+                          child: _ReferenceOverlayControls(
+                            enabled: _referenceEnabled,
+                            loading: _referenceLoading,
+                            available: _referenceImage != null,
+                            opacity: _referenceOpacity,
+                            fit: _referenceFit,
+                            mode: _referenceMode,
+                            flipped: _referenceFlipped,
+                            transform: _referenceTransform,
+                            onToggle: _toggleReference,
+                            onOpacityChanged: (value) =>
+                                setState(() => _referenceOpacity = value),
+                            onFitChanged: (value) =>
+                                setState(() => _referenceFit = value),
+                            onMode: _setReferenceMode,
+                            onFlip: () => setState(
+                                () => _referenceFlipped = !_referenceFlipped),
+                            onTransform: (transform) =>
+                                setState(() => _referenceTransform = transform),
+                            onResetTransform: _resetReferenceTransform,
+                          ),
+                        ),
+                    ],
                   );
                 },
               ),
@@ -891,11 +951,6 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
               left: 0,
               right: 0,
               child: _CameraTopBar(
-                hasReference: hasReference,
-                referenceAvailable: _referenceImage != null,
-                referenceEnabled: _referenceEnabled,
-                referenceLoading: _referenceLoading,
-                onReference: _toggleReference,
                 formatLabel: _preferences.format == FilmWindowFormat.custom
                     ? _preferences.customWindow?.label ?? 'Custom'
                     : _preferences.format.label,
@@ -905,34 +960,10 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
                 onRotate: _toggleGuideOrientation,
               ),
             ),
-            if (hasReference)
-              Positioned(
-                left: 16,
-                right: 16,
-                bottom: 98,
-                child: _ReferenceOverlayControls(
-                  enabled: _referenceEnabled,
-                  loading: _referenceLoading,
-                  available: _referenceImage != null,
-                  opacity: _referenceOpacity,
-                  mode: _referenceMode,
-                  flipped: _referenceFlipped,
-                  transform: _referenceTransform,
-                  onToggle: _toggleReference,
-                  onOpacityChanged: (value) =>
-                      setState(() => _referenceOpacity = value),
-                  onMode: _setReferenceMode,
-                  onFlip: () =>
-                      setState(() => _referenceFlipped = !_referenceFlipped),
-                  onTransform: (transform) =>
-                      setState(() => _referenceTransform = transform),
-                  onResetTransform: _resetReferenceTransform,
-                ),
-              ),
             Positioned(
               left: 0,
               right: 0,
-              bottom: 16,
+              bottom: -2,
               child: Center(
                 child: frozen
                     ? _FrozenSaveActions(
@@ -1070,6 +1101,7 @@ class _CameraReferencePreviewSurface extends StatelessWidget {
     required this.referenceEnabled,
     required this.referenceTemporarilyHidden,
     required this.referenceOpacity,
+    required this.referenceFit,
     required this.referenceFlipped,
     required this.referenceTransform,
     required this.sharedFrozenTransform,
@@ -1087,6 +1119,7 @@ class _CameraReferencePreviewSurface extends StatelessWidget {
   final bool referenceEnabled;
   final bool referenceTemporarilyHidden;
   final double referenceOpacity;
+  final double referenceFit;
   final bool referenceFlipped;
   final CameraOverlayTransform referenceTransform;
   final CameraOverlayTransform sharedFrozenTransform;
@@ -1156,6 +1189,7 @@ class _CameraReferencePreviewSurface extends StatelessWidget {
               image: referenceImage!,
               frame: referenceFrame,
               opacity: referenceOpacity,
+              fit: referenceFit,
               flipped: referenceFlipped,
               transform: referenceTransform,
             ),
@@ -1180,6 +1214,7 @@ class _ReferenceOverlayImage extends StatelessWidget {
     required this.image,
     required this.frame,
     required this.opacity,
+    required this.fit,
     required this.flipped,
     required this.transform,
   });
@@ -1187,6 +1222,7 @@ class _ReferenceOverlayImage extends StatelessWidget {
   final CameraReferenceOverlayImage image;
   final CameraReferenceFrame? frame;
   final double opacity;
+  final double fit;
   final bool flipped;
   final CameraOverlayTransform transform;
 
@@ -1208,13 +1244,17 @@ class _ReferenceOverlayImage extends StatelessWidget {
               ),
               child: Transform.scale(
                 key: const Key('camera-reference-frame-transform'),
-                scaleX: (flipped ? -1 : 1) * transform.scale * geometry.scale,
-                scaleY: transform.scale * geometry.scale,
+                scaleX: (flipped ? -1 : 1) *
+                    transform.scale *
+                    geometry.scale *
+                    (1 + fit.clamp(0, 1)),
+                scaleY:
+                    transform.scale * geometry.scale * (1 + fit.clamp(0, 1)),
                 alignment: Alignment.center,
                 child: Image(
                   image: image.provider,
                   key: const Key('camera-reference-overlay'),
-                  fit: BoxFit.cover,
+                  fit: BoxFit.contain,
                   filterQuality: FilterQuality.medium,
                   errorBuilder: (_, __, ___) => const SizedBox.shrink(),
                 ),
@@ -1233,11 +1273,13 @@ class _ReferenceOverlayControls extends StatelessWidget {
     required this.loading,
     required this.available,
     required this.opacity,
+    required this.fit,
     required this.mode,
     required this.flipped,
     required this.transform,
     required this.onToggle,
     required this.onOpacityChanged,
+    required this.onFitChanged,
     required this.onMode,
     required this.onFlip,
     required this.onTransform,
@@ -1248,11 +1290,13 @@ class _ReferenceOverlayControls extends StatelessWidget {
   final bool loading;
   final bool available;
   final double opacity;
+  final double fit;
   final CameraReferenceOverlayMode mode;
   final bool flipped;
   final CameraOverlayTransform transform;
   final VoidCallback onToggle;
   final ValueChanged<double> onOpacityChanged;
+  final ValueChanged<double> onFitChanged;
   final ValueChanged<CameraReferenceOverlayMode> onMode;
   final VoidCallback onFlip;
   final ValueChanged<CameraOverlayTransform> onTransform;
@@ -1304,6 +1348,20 @@ class _ReferenceOverlayControls extends StatelessWidget {
                     value: opacity,
                     onChanged: onOpacityChanged,
                   ),
+                ),
+                Row(
+                  children: [
+                    const Text('Contain',
+                        style: TextStyle(color: Colors.white54, fontSize: 12)),
+                    Expanded(
+                      child: Semantics(
+                        label: 'Reference scale from contain to cover',
+                        child: Slider(value: fit, onChanged: onFitChanged),
+                      ),
+                    ),
+                    const Text('Cover',
+                        style: TextStyle(color: Colors.white54, fontSize: 12)),
+                  ],
                 ),
                 Row(
                   children: [
@@ -1365,11 +1423,6 @@ class _ReferenceModeButton extends StatelessWidget {
 
 class _CameraTopBar extends StatelessWidget {
   const _CameraTopBar({
-    required this.hasReference,
-    required this.referenceAvailable,
-    required this.referenceEnabled,
-    required this.referenceLoading,
-    required this.onReference,
     required this.formatLabel,
     required this.onFormat,
     required this.portrait,
@@ -1377,11 +1430,6 @@ class _CameraTopBar extends StatelessWidget {
     required this.onRotate,
   });
 
-  final bool hasReference;
-  final bool referenceAvailable;
-  final bool referenceEnabled;
-  final bool referenceLoading;
-  final VoidCallback onReference;
   final String formatLabel;
   final VoidCallback onFormat;
   final bool portrait;
@@ -1426,31 +1474,6 @@ class _CameraTopBar extends StatelessWidget {
               color: Colors.white,
               icon: Icon(
                   portrait ? Icons.screen_rotation_alt : Icons.screen_rotation),
-            ),
-          if (hasReference)
-            Semantics(
-              label: referenceLoading
-                  ? 'Loading Concept reference'
-                  : referenceAvailable
-                      ? 'Concept reference is attached'
-                      : 'Concept reference is unavailable',
-              child: IconButton(
-                tooltip: referenceAvailable
-                    ? referenceEnabled
-                        ? 'Hide reference'
-                        : 'Show reference'
-                    : 'Reference unavailable',
-                onPressed: referenceAvailable && !referenceLoading
-                    ? onReference
-                    : null,
-                color: referenceEnabled ? Colors.lightBlueAccent : Colors.white,
-                icon: referenceLoading
-                    ? const SizedBox.square(
-                        dimension: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.image_outlined),
-              ),
             ),
           const SizedBox(width: 8),
         ],
