@@ -834,7 +834,7 @@ void main() {
         'search-tab-14');
   });
 
-  testWidgets('Reframe stores a normalized frame without changing the source',
+  testWidgets('Reframe activates inline without changing the source',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(500, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -858,16 +858,19 @@ void main() {
       find.byKey(const Key('open-concept-reference-reframe-reference')),
     );
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('concept-reframe-viewport')), findsOneWidget);
-    // The explicit zoom control is the desktop/keyboard alternative to the
-    // same pinch gesture; both write the same normalized frame.
-    await tester.tap(find.byKey(const Key('concept-reframe-zoom-in')));
-    await tester.pump();
-    await tester.tap(find.byKey(const Key('concept-reframe-done')));
+    expect(find.byKey(const Key('concept-reframe-viewport')), findsNothing);
+    expect(
+      find.byKey(const Key('concept-reference-frame-reframe-reference')),
+      findsOneWidget,
+    );
+    // A normal tap ends the inline edit and persists the card frame.
+    await tester.tap(
+      find.byKey(const Key('open-concept-reference-reframe-reference')),
+    );
     await tester.pumpAndSettle();
 
     final reference = (await repository.getReferences(concept.id)).single;
-    expect(reference.frame.scale, greaterThan(1));
+    expect(reference.frame.scale, 1);
     expect(reference.photoId, photo.id);
   });
 
@@ -954,7 +957,8 @@ void main() {
         firstTransform.transform.storage[0]);
   });
 
-  testWidgets('Reframe Reset saves identity rather than the opening frame',
+  testWidgets(
+      'Reframe keeps its opening frame until an inline gesture changes it',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(500, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -987,15 +991,15 @@ void main() {
       find.byKey(const Key('open-concept-reference-reset-reference')),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('concept-reframe-reset')));
-    await tester.tap(find.byKey(const Key('concept-reframe-done')));
+    final card = find.byKey(
+      const Key('open-concept-reference-reset-reference'),
+    );
+    await tester.tap(card);
     await tester.pumpAndSettle();
     final saved = (await repository.getReferences(concept.id)).single.frame;
-    expect(saved.scale, 1);
-    expect(saved.offsetX, 0);
-    expect(saved.offsetY, 0);
-    expect(saved.cropLeft, 0);
-    expect(saved.cropRight, 1);
+    expect(saved.scale, 2);
+    expect(saved.offsetX, .3);
+    expect(saved.offsetY, -.3);
   });
 
   testWidgets('Move to To-do keeps named assignment and is idempotent',
@@ -1045,8 +1049,7 @@ void main() {
     expect(await repository.getTodos(concept.id), hasLength(1));
   });
 
-  testWidgets('Reframe keyboard zoom is a desktop alternative to pinch',
-      (tester) async {
+  testWidgets('Reframe has no modal keyboard editor', (tester) async {
     await tester.binding.setSurfaceSize(const Size(500, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final repository = InMemoryConceptRepository();
@@ -1069,24 +1072,8 @@ void main() {
       find.byKey(const Key('open-concept-reference-keyboard-reference')),
     );
     await tester.pumpAndSettle();
-    await tester.sendKeyEvent(LogicalKeyboardKey.equal);
-    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-    await tester.pumpAndSettle();
-    expect((await repository.getReferences(concept.id)).single.frame.scale,
-        greaterThan(1));
-
-    // Reopen after an actual edit: the saved frame remains a card transform,
-    // rather than only being present in repository data.
-    await tester.pumpWidget(_app(repository, [photo], concept));
-    await tester.pumpAndSettle();
-    await tester.drag(
-        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
-    await tester.pumpAndSettle();
-    final transform = tester.widget<Transform>(find.descendant(
-      of: find.byKey(const Key('concept-reference-frame-keyboard-reference')),
-      matching: find.byKey(const Key('concept-reference-frame-transform')),
-    ));
-    expect(transform.transform.storage[0], greaterThan(1));
+    expect(find.byKey(const Key('concept-reframe-viewport')), findsNothing);
+    expect(find.byType(AlertDialog), findsNothing);
   });
 }
 

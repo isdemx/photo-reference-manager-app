@@ -8,6 +8,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:photographers_reference_app/src/mini-apps/color_harmony_game.dart';
 import 'package:photographers_reference_app/src/mini-apps/hang_photos_game_screen.dart';
 import 'package:photographers_reference_app/src/mini-apps/photo_magnet_game_screen.dart';
+import 'package:photographers_reference_app/src/domain/entities/category.dart';
 import 'package:photographers_reference_app/src/presentation/bloc/category_bloc.dart';
 import 'package:photographers_reference_app/src/presentation/bloc/photo_bloc.dart';
 import 'package:photographers_reference_app/src/presentation/bloc/session_bloc.dart';
@@ -17,6 +18,7 @@ import 'package:photographers_reference_app/src/presentation/widgets/category_wi
 import 'package:photographers_reference_app/src/presentation/widgets/settings_dialog.dart';
 import 'package:photographers_reference_app/src/presentation/screens/macos_main_screen.dart';
 import 'package:photographers_reference_app/src/presentation/screens/concepts_screen.dart';
+import 'package:photographers_reference_app/src/presentation/screens/camera_viewfinder_screen.dart';
 import 'package:photographers_reference_app/src/presentation/theme/app_theme.dart';
 import 'package:photographers_reference_app/src/utils/platform_utils.dart';
 
@@ -32,6 +34,7 @@ class _MainScreenState extends State<MainScreen> {
   Timer? _tapTimer;
 
   String? _appVersion;
+  bool _showConcepts = false;
 
   @override
   void initState() {
@@ -227,11 +230,12 @@ class _MainScreenState extends State<MainScreen> {
             },
           ),
           IconButton(
-            icon: const Icon(Iconsax.lamp_on),
-            tooltip: 'Concepts',
+            icon: const Icon(Iconsax.camera),
+            tooltip: 'Camera',
             onPressed: () {
               Navigator.of(context).push(
-                MaterialPageRoute(builder: (_) => const ConceptsScreen()),
+                MaterialPageRoute(
+                    builder: (_) => const CameraViewfinderScreen()),
               );
             },
           ),
@@ -267,40 +271,14 @@ class _MainScreenState extends State<MainScreen> {
                         (categories.length == 1 &&
                             categories.first.name == "General")) &&
                     photos.isEmpty) {
-                  return ListView(
-                    children: [
-                      _buildAddCategoryButton(context),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 80, 16, 16),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            const Text(
-                              'Welcome to Refma!\n\nTo get started, upload your first image using the "+" button above. You can also create categories and folders to organize your images efficiently.',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(fontSize: 16.0),
-                            ),
-                            const SizedBox(height: 20),
-                            ElevatedButton(
-                              onPressed: () {
-                                Navigator.pushNamed(context, '/upload');
-                              },
-                              child: const Text('Upload'),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
+                  return _homeBody(
+                    context,
+                    categories: categories,
+                    isEmpty: true,
                   );
                 }
 
-                return ListView(
-                  children: [
-                    _buildAddCategoryButton(context),
-                    for (final category in categories)
-                      CategoryWidget(category: category),
-                  ],
-                );
+                return _homeBody(context, categories: categories);
               }
 
               return const Center(child: Text('Failed to load content.'));
@@ -310,4 +288,61 @@ class _MainScreenState extends State<MainScreen> {
       ),
     );
   }
+
+  Widget _homeBody(
+    BuildContext context, {
+    required List<Category> categories,
+    bool isEmpty = false,
+  }) =>
+      Column(
+        children: [
+          _buildAddCategoryButton(context),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+            child: SegmentedButton<bool>(
+              segments: const [
+                ButtonSegment(value: false, label: Text('Folders')),
+                ButtonSegment(value: true, label: Text('Concepts')),
+              ],
+              selected: {_showConcepts},
+              showSelectedIcon: false,
+              onSelectionChanged: (value) =>
+                  setState(() => _showConcepts = value.first),
+            ),
+          ),
+          Expanded(
+            child: _showConcepts
+                ? const ConceptsScreen(embedded: true)
+                : isEmpty
+                    ? ListView(
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 80, 16, 16),
+                            child: Column(
+                              children: [
+                                const Text(
+                                  'Welcome to Refma!\n\nUpload your first image or create a category to get started.',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(fontSize: 16),
+                                ),
+                                const SizedBox(height: 20),
+                                ElevatedButton(
+                                  onPressed: () =>
+                                      Navigator.pushNamed(context, '/upload'),
+                                  child: const Text('Upload'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      )
+                    : ListView(
+                        children: [
+                          for (final category in categories)
+                            CategoryWidget(category: category),
+                        ],
+                      ),
+          ),
+        ],
+      );
 }

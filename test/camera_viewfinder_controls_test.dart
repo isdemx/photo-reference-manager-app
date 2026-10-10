@@ -125,7 +125,7 @@ void main() {
     final square = fittedFilmWindow(
       availableWidth: 300,
       availableHeight: 400,
-      aspectRatio: FilmWindowFormat.format6x6.aspectRatio(),
+      aspectRatio: FilmWindowFormat.format1x1.aspectRatio(),
     );
     expect(square.width, 300);
     expect(square.height, 300);

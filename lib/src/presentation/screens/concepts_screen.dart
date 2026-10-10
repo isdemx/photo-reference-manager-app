@@ -24,7 +24,11 @@ import 'package:uuid/uuid.dart';
 /// Concept list/navigation and the edit surface for the durable fields that
 /// already exist in the C02/C03 aggregate.
 class ConceptsScreen extends StatefulWidget {
-  const ConceptsScreen({super.key});
+  const ConceptsScreen({super.key, this.embedded = false});
+
+  /// Home keeps Concepts in a content tab, while the standalone route retains
+  /// its own app bar and create action.
+  final bool embedded;
 
   @override
   State<ConceptsScreen> createState() => _ConceptsScreenState();
@@ -73,6 +77,48 @@ class _ConceptsScreenState extends State<ConceptsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final content = FutureBuilder<List<Concept>>(
+      future: _concepts,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        if (snapshot.hasError) {
+          return const Center(child: Text('Could not load Concepts.'));
+        }
+        final concepts = List<Concept>.of(snapshot.data ?? const [])
+          ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+        if (concepts.isEmpty) return _EmptyConcepts(onCreate: _openEditor);
+        return LayoutBuilder(
+          builder: (context, constraints) => ListView.separated(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
+            itemCount: concepts.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 12),
+            itemBuilder: (context, index) => _ConceptCard(
+              concept: concepts[index],
+              onTap: () => _openConcept(concepts[index]),
+            ),
+          ),
+        );
+      },
+    );
+    if (widget.embedded) {
+      return Stack(
+        children: [
+          content,
+          Positioned(
+            right: 16,
+            bottom: 16,
+            child: FloatingActionButton.small(
+              key: const Key('create-concept'),
+              onPressed: _openEditor,
+              tooltip: 'New Concept',
+              child: const Icon(Icons.add),
+            ),
+          ),
+        ],
+      );
+    }
     return Scaffold(
       appBar: AppBar(
         title: const Text('Concepts'),
@@ -83,52 +129,7 @@ class _ConceptsScreenState extends State<ConceptsScreen> {
         icon: const Icon(Icons.add),
         label: const Text('New Concept'),
       ),
-      body: FutureBuilder<List<Concept>>(
-        future: _concepts,
-        builder: (context, snapshot) {
-          if (snapshot.connectionState != ConnectionState.done) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          if (snapshot.hasError) {
-            return const Center(child: Text('Could not load Concepts.'));
-          }
-          final concepts = List<Concept>.of(snapshot.data ?? const [])
-            ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-          if (concepts.isEmpty) {
-            return _EmptyConcepts(onCreate: _openEditor);
-          }
-          return LayoutBuilder(
-            builder: (context, constraints) {
-              if (constraints.maxWidth >= 700) {
-                final columns = constraints.maxWidth >= 1100 ? 3 : 2;
-                return GridView.builder(
-                  padding: const EdgeInsets.fromLTRB(24, 24, 24, 96),
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: columns,
-                    mainAxisExtent: 120,
-                    crossAxisSpacing: 14,
-                    mainAxisSpacing: 14,
-                  ),
-                  itemCount: concepts.length,
-                  itemBuilder: (context, index) => _ConceptCard(
-                    concept: concepts[index],
-                    onTap: () => _openConcept(concepts[index]),
-                  ),
-                );
-              }
-              return ListView.separated(
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
-                itemCount: concepts.length,
-                separatorBuilder: (_, __) => const SizedBox(height: 12),
-                itemBuilder: (context, index) => _ConceptCard(
-                  concept: concepts[index],
-                  onTap: () => _openConcept(concepts[index]),
-                ),
-              );
-            },
-          );
-        },
-      ),
+      body: content,
     );
   }
 }
@@ -357,10 +358,12 @@ class _ConceptEditorScreenState extends State<ConceptEditorScreen> {
       setState(() {
         _concept = saved;
         _created = true;
+        _saving = false;
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Concept saved.')),
-      );
+      // Save is a completion action, not a draft action: return to the
+      // Concept immediately so its changes are visible without a second tap.
+      Navigator.of(context).pop();
+      return;
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(

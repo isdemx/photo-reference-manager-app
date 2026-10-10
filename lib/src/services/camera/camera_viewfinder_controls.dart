@@ -7,7 +7,10 @@ import 'package:photographers_reference_app/src/services/camera/camera_runtime.d
 /// a clean image with the selected aspect metadata.
 enum FilmWindowFormat {
   format135,
-  format6x6,
+  format4x5,
+  format16x9,
+  format16x10,
+  format1x1,
   format6x7,
   custom,
 }
@@ -15,15 +18,21 @@ enum FilmWindowFormat {
 extension FilmWindowFormatX on FilmWindowFormat {
   String get label => switch (this) {
         FilmWindowFormat.format135 => '135 · 3:2',
-        FilmWindowFormat.format6x6 => '6×6 · 1:1',
-        FilmWindowFormat.format6x7 => '6×7 · 7:6',
+        FilmWindowFormat.format4x5 => '4:5',
+        FilmWindowFormat.format16x9 => '16:9',
+        FilmWindowFormat.format16x10 => '16:10',
+        FilmWindowFormat.format1x1 => '1:1',
+        FilmWindowFormat.format6x7 => '6:7',
         FilmWindowFormat.custom => 'Custom',
       };
 
   double aspectRatio({CameraFilmWindow? customWindow}) => switch (this) {
         FilmWindowFormat.format135 => 36 / 24,
-        FilmWindowFormat.format6x6 => 1,
-        FilmWindowFormat.format6x7 => 7 / 6,
+        FilmWindowFormat.format4x5 => 4 / 5,
+        FilmWindowFormat.format16x9 => 16 / 9,
+        FilmWindowFormat.format16x10 => 16 / 10,
+        FilmWindowFormat.format1x1 => 1,
+        FilmWindowFormat.format6x7 => 6 / 7,
         FilmWindowFormat.custom => customWindow?.aspectRatio ?? 36 / 24,
       };
 }

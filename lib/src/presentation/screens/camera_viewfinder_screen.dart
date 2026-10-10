@@ -154,9 +154,10 @@ class _CameraViewfinderScreenState extends State<CameraViewfinderScreen>
       final preferred = preferredModule == null
           ? null
           : modules.where((item) => item.id == preferredModule.id).firstOrNull;
-      final back = modules
+      final backModules = modules
           .where((item) => item.lensDirection.name == 'back')
-          .firstOrNull;
+          .toList(growable: false);
+      final back = backModules.firstOrNull;
       final module = preferred ?? back ?? modules.first;
       final session = await _runtime.start(module);
       if (_isStale(generation)) {
@@ -164,7 +165,11 @@ class _CameraViewfinderScreenState extends State<CameraViewfinderScreen>
         return;
       }
       _setState(() {
-        _modules = modules;
+        // Refma's finder is explicitly a rear-camera planning tool. The
+        // selfie camera is neither exposed nor offered as a module choice.
+        _modules = backModules.isEmpty
+            ? <CameraModuleCapabilities>[module]
+            : backModules;
         _session = session;
         _status = CameraAccessStatus.granted;
       });
@@ -632,9 +637,12 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
         preferred: _preferences.requestedLenses,
       );
 
+  List<double> get _displayLenses =>
+      _selectableLenses.isEmpty ? standardFilmFocalLengths : _selectableLenses;
+
   Future<void> _ensureReachableSelection() async {
     if (!_preferencesReady) return;
-    final reachable = _selectableLenses;
+    final reachable = _displayLenses;
     if (reachable.isEmpty) return;
     final selected = reachable.contains(_preferences.selectedLensMm)
         ? _preferences.selectedLensMm
@@ -668,7 +676,7 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
   }
 
   Future<void> _selectLens(double focalLengthMm, {bool haptic = true}) async {
-    if (!_selectableLenses.contains(focalLengthMm) ||
+    if (!_displayLenses.contains(focalLengthMm) ||
         focalLengthMm == _preferences.selectedLensMm) {
       return;
     }
@@ -744,7 +752,8 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            for (final format in FilmWindowFormat.values)
+            for (final format in FilmWindowFormat.values
+                .where((format) => format != FilmWindowFormat.custom))
               ListTile(
                 title: Text(format.label),
                 subtitle: format == FilmWindowFormat.custom
@@ -786,35 +795,53 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
         child: Stack(
           children: [
             Positioned.fill(
-              child: _CameraReferencePreviewSurface(
-                livePreview: widget.session.buildPreview(),
-                frozenStill: _frozenStill,
-                referenceImage: _referenceImage,
-                referenceFrame: widget.referenceContext?.initialFrame,
-                referenceEnabled: _referenceEnabled,
-                referenceTemporarilyHidden: _holdReferenceHidden,
-                referenceOpacity: _referenceOpacity,
-                referenceFlipped: _referenceFlipped,
-                referenceTransform: _referenceTransform,
-                sharedFrozenTransform: _frozenTransform,
-                frozen: frozen,
-                onScaleStart: _onFrozenScaleStart,
-                onScaleUpdate: _onFrozenScaleUpdate,
-                onHoldStart: () {
-                  if (_referenceEnabled) {
-                    setState(() => _holdReferenceHidden = true);
-                  }
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final guide = fittedFilmWindow(
+                    availableWidth: constraints.maxWidth - 24,
+                    availableHeight: constraints.maxHeight - 206,
+                    aspectRatio: aspectRatio,
+                  );
+                  return Center(
+                    child: SizedBox(
+                      width: guide.width,
+                      height: guide.height,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: .88),
+                            width: 1.5,
+                          ),
+                        ),
+                        child: _CameraReferencePreviewSurface(
+                          livePreview: widget.session.buildPreview(),
+                          frozenStill: _frozenStill,
+                          referenceImage: _referenceImage,
+                          referenceFrame: widget.referenceContext?.initialFrame,
+                          referenceEnabled: _referenceEnabled,
+                          referenceTemporarilyHidden: _holdReferenceHidden,
+                          referenceOpacity: _referenceOpacity,
+                          referenceFlipped: _referenceFlipped,
+                          referenceTransform: _referenceTransform,
+                          sharedFrozenTransform: _frozenTransform,
+                          frozen: frozen,
+                          onScaleStart: _onFrozenScaleStart,
+                          onScaleUpdate: _onFrozenScaleUpdate,
+                          onHoldStart: () {
+                            if (_referenceEnabled) {
+                              setState(() => _holdReferenceHidden = true);
+                            }
+                          },
+                          onHoldEnd: () {
+                            if (_holdReferenceHidden) {
+                              setState(() => _holdReferenceHidden = false);
+                            }
+                          },
+                        ),
+                      ),
+                    ),
+                  );
                 },
-                onHoldEnd: () {
-                  if (_holdReferenceHidden) {
-                    setState(() => _holdReferenceHidden = false);
-                  }
-                },
-              ),
-            ),
-            Positioned.fill(
-              child: IgnorePointer(
-                child: _FilmWindowGuide(aspectRatio: aspectRatio),
               ),
             ),
             Positioned(
@@ -867,7 +894,7 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
                 modules: widget.modules,
                 onSelectModule: widget.onSelectModule,
                 preferencesReady: _preferencesReady,
-                focalLengths: _selectableLenses,
+                focalLengths: _displayLenses,
                 selectedFocalLength: _preferences.selectedLensMm,
                 onSelectLens: _selectLens,
                 onAddLens: _addCustomLens,
@@ -1195,10 +1222,6 @@ class _ReferenceOverlayControls extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  Switch(
-                    value: enabled,
-                    onChanged: available && !loading ? (_) => onToggle() : null,
-                  ),
                   Expanded(
                     child: Text(
                       loading
@@ -1379,12 +1402,7 @@ class _CameraTopBar extends StatelessWidget {
                     : const Icon(Icons.image_outlined),
               ),
             ),
-          const SizedBox(width: 12),
-          Semantics(
-            label:
-                '${module.label}, FOV calibration ${module.fovCalibration.isCalibrated ? 'available' : 'unavailable'}',
-            child: const Icon(Icons.camera_alt_outlined, color: Colors.white),
-          ),
+          const SizedBox(width: 8),
         ],
       );
 }
@@ -1456,7 +1474,7 @@ class _ViewfinderControlsState extends State<_ViewfinderControls> {
     // The rack may be scaled down on a narrow device. Use its rendered mark
     // width rather than the unscaled layout width, so selection follows the
     // finger at the point it visibly crosses a mark.
-    final index = (_dragStartIndex - _dragDistance / visualLensExtent)
+    final index = (_dragStartIndex - _dragDistance / (visualLensExtent * .75))
         .round()
         .clamp(0, widget.focalLengths.length - 1);
     _selectCrossedLens(index);
@@ -1472,136 +1490,50 @@ class _ViewfinderControlsState extends State<_ViewfinderControls> {
 
   @override
   Widget build(BuildContext context) => Material(
-        color: Colors.black.withValues(alpha: .62),
-        borderRadius: BorderRadius.circular(16),
+        color: Colors.black.withValues(alpha: .54),
+        borderRadius: BorderRadius.circular(20),
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+          padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
           child: Column(
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (widget.modules.length > 1)
-                DropdownButtonHideUnderline(
-                  child: DropdownButton<String>(
-                    value: widget.capability.id,
-                    isExpanded: true,
-                    dropdownColor: Colors.grey.shade900,
-                    iconEnabledColor: Colors.white,
-                    style: const TextStyle(color: Colors.white),
-                    items: widget.modules
-                        .map((module) => DropdownMenuItem<String>(
-                              value: module.id,
-                              child: Text(module.label),
-                            ))
-                        .toList(growable: false),
-                    onChanged: (id) {
-                      if (id == null || id == widget.capability.id) return;
-                      widget.onSelectModule(
-                        widget.modules.firstWhere((module) => module.id == id),
-                      );
-                    },
-                  ),
-                )
-              else
-                Text(widget.capability.label,
-                    style: const TextStyle(
-                        color: Colors.white, fontWeight: FontWeight.w600)),
-              const SizedBox(height: 4),
-              Text(
-                widget.capability.fovCalibration.isCalibrated
-                    ? 'Calibrated field of view'
-                    : 'FOV is not calibrated for this module yet.',
-                style: const TextStyle(color: Colors.white70, fontSize: 12),
-              ),
-              if (!widget.preferencesReady)
-                const Padding(
-                  padding: EdgeInsets.only(top: 8),
-                  // Deliberately static: preference I/O must not keep the
-                  // live camera render loop animating while the preview is
-                  // already usable (and remains deterministic in tests).
-                  child: Text(
-                    'Loading camera controls…',
-                    style: TextStyle(color: Colors.white54, fontSize: 12),
-                  ),
-                )
-              else if (widget.focalLengths.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.only(top: 8),
-                  child: Text(
-                    'Film lens controls are unavailable until this module is calibrated.',
-                    style: TextStyle(color: Colors.white70, fontSize: 12),
-                  ),
-                )
-              else ...[
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Semantics(
-                        label: 'Film lens selector',
-                        hint: 'Swipe to choose a calibrated film focal length',
-                        onIncrease: () => _stepLens(1),
-                        onDecrease: () => _stepLens(-1),
-                        child: LayoutBuilder(
-                          builder: (context, constraints) {
-                            final visualLensExtent = math.min(
-                              _lensExtent,
-                              constraints.maxWidth / widget.focalLengths.length,
-                            );
-                            return Listener(
-                              key: const Key('film-lens-drag-surface'),
-                              behavior: HitTestBehavior.opaque,
-                              onPointerDown: (_) => _startLensDrag(),
-                              onPointerMove: (details) => _updateLensDrag(
-                                details.delta.dx,
-                                visualLensExtent: visualLensExtent,
-                              ),
-                              child: SizedBox(
-                                height: 44,
-                                child: FittedBox(
-                                  fit: BoxFit.scaleDown,
-                                  alignment: Alignment.centerLeft,
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      for (final focal in widget.focalLengths)
-                                        _LensMark(
-                                          focalLength: focal,
-                                          selected: focal ==
-                                              widget.selectedFocalLength,
-                                          onTap: () =>
-                                              widget.onSelectLens(focal),
-                                        ),
-                                    ],
-                                  ),
+              Semantics(
+                label: 'Film focal length slider',
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final visualLensExtent = math.min(
+                      _lensExtent,
+                      constraints.maxWidth / widget.focalLengths.length,
+                    );
+                    return Listener(
+                      key: const Key('film-lens-drag-surface'),
+                      behavior: HitTestBehavior.opaque,
+                      onPointerDown: (_) => _startLensDrag(),
+                      onPointerMove: (details) => _updateLensDrag(
+                        details.delta.dx,
+                        visualLensExtent: visualLensExtent,
+                      ),
+                      child: SizedBox(
+                        height: 44,
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (final focal in widget.focalLengths)
+                                _LensMark(
+                                  focalLength: focal,
+                                  selected: focal == widget.selectedFocalLength,
+                                  onTap: () => widget.onSelectLens(focal),
                                 ),
-                              ),
-                            );
-                          },
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                    IconButton(
-                      tooltip: 'Edit lens rack',
-                      onPressed: widget.onManageLenses,
-                      color: Colors.white,
-                      icon: const Icon(Icons.tune),
-                    ),
-                    IconButton(
-                      tooltip: 'Add custom lens',
-                      onPressed: widget.onAddLens,
-                      color: Colors.white,
-                      icon: const Icon(Icons.add),
-                    ),
-                  ],
+                    );
+                  },
                 ),
-              ],
-              if (widget.capability.minZoom != null &&
-                  widget.capability.maxZoom != null)
-                Text(
-                  'Device zoom ${widget.capability.minZoom!.toStringAsFixed(1)}–${widget.capability.maxZoom!.toStringAsFixed(1)}×',
-                  style: const TextStyle(color: Colors.white54, fontSize: 11),
-                ),
+              ),
             ],
           ),
         ),

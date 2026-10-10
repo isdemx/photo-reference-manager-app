@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -71,6 +72,9 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
   bool _showCompletedTodos = false;
   _ConceptInteractionMode _interactionMode = _ConceptInteractionMode.select;
   final Set<String> _selectedReferenceIds = <String>{};
+  final Map<String, NormalizedFrame> _reframeDrafts =
+      <String, NormalizedFrame>{};
+  String? _activeReframeReferenceId;
   final ScrollController _tabScrollController = ScrollController();
   final GlobalKey _tabStripKey = GlobalKey(debugLabel: 'concept-sticky-tabs');
 
@@ -203,14 +207,28 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
   }
 
   Future<void> _toggleTodo(ConceptTodo todo) async {
-    await _repository!.updateTodo(todo.copyWith(
+    final updated = todo.copyWith(
       isDone: !todo.isDone,
       completedAt: !todo.isDone ? DateTime.now() : null,
-    ));
-    if (!mounted) return;
+    );
+    // Keep the gallery in place while the write is in flight. Replacing the
+    // Future here used to show the loading state again and made a small
+    // checkbox tap look like a full page reload.
     setState(() {
-      _detail = _load(_repository!);
+      _detail = _detail.then((detail) => _ConceptDetailData(
+            references: detail.references,
+            tabs: detail.tabs,
+            todos: detail.todos
+                .map((item) => item.id == updated.id ? updated : item)
+                .toList(growable: false),
+          ));
     });
+    try {
+      await _repository!.updateTodo(updated);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _detail = _load(_repository!));
+    }
   }
 
   Future<void> _assignReferenceToTab(
@@ -256,6 +274,32 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
       if (!_selectedReferenceIds.add(reference.id)) {
         _selectedReferenceIds.remove(reference.id);
       }
+    });
+  }
+
+  void _clearSelection() => setState(_selectedReferenceIds.clear);
+
+  Future<void> _addSelectedToTodo() async {
+    if (_selectedReferenceIds.isEmpty) return;
+    final detail = await _detail;
+    final existing = detail.todos.map((todo) => todo.referenceId).toSet();
+    var order = detail.todos.length;
+    for (final reference in detail.references) {
+      if (!_selectedReferenceIds.contains(reference.id) ||
+          existing.contains(reference.id)) {
+        continue;
+      }
+      await _repository!.addTodo(ConceptTodo(
+        id: const Uuid().v4(),
+        conceptId: _concept.id,
+        referenceId: reference.id,
+        order: order++,
+      ));
+    }
+    if (!mounted) return;
+    setState(() {
+      _selectedReferenceIds.clear();
+      _detail = _load(_repository!);
     });
   }
 
@@ -312,19 +356,36 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
     );
   }
 
-  Future<void> _openReframe(ConceptReference reference, Photo photo) async {
-    final frame = await showDialog<NormalizedFrame>(
-      context: context,
-      builder: (_) =>
-          _ReframeDialog(photo: photo, initialFrame: reference.frame),
-    );
-    if (frame == null) return;
-    await _repository!.updateReference(reference.copyWith(frame: frame));
-    if (!mounted) return;
-    final reloaded = _load(_repository!);
+  void _beginReframe(ConceptReference reference) {
+    final previousId = _activeReframeReferenceId;
+    if (previousId != null && previousId != reference.id) {
+      unawaited(_commitReframe(previousId));
+    }
     setState(() {
-      _detail = reloaded;
+      _activeReframeReferenceId = reference.id;
+      _reframeDrafts.putIfAbsent(reference.id, () => reference.frame);
     });
+  }
+
+  void _updateReframe(ConceptReference reference, NormalizedFrame frame) {
+    setState(() => _reframeDrafts[reference.id] = frame);
+  }
+
+  Future<void> _commitReframe(String referenceId) async {
+    final draft = _reframeDrafts.remove(referenceId);
+    if (mounted) {
+      setState(() {
+        if (_activeReframeReferenceId == referenceId) {
+          _activeReframeReferenceId = null;
+        }
+      });
+    }
+    if (draft == null) return;
+    final detail = await _detail;
+    final reference =
+        detail.references.where((item) => item.id == referenceId).firstOrNull;
+    if (reference == null) return;
+    await _repository!.updateReference(reference.copyWith(frame: draft));
   }
 
   void _openViewer(
@@ -453,38 +514,57 @@ class _ConceptDetailScreenState extends State<ConceptDetailScreen> {
                 photoState is PhotoLoaded ? photoState.photos : const <Photo>[];
             final entries = _resolvedEntries(detail.references, allPhotos);
             return Scaffold(
-              body: _ConceptScrollView(
-                concept: _concept,
-                detail: detail,
-                activeTabKey: _validatedActiveTabKey(detail.tabs),
-                showCompletedTodos: _showCompletedTodos,
-                entries: entries,
-                onOpenPhoto: _openViewer,
-                onEdit: widget.editorBuilder == null ? null : _openEditor,
-                onRemoveReference: _removeReference,
-                onReplaceReference: (reference) =>
-                    _replaceReference(reference, allPhotos),
-                onSelectTab: (key) => _selectTab(key, detail.tabs),
-                onCreateTab: _createTab,
-                onDeleteTab: _deleteTab,
-                onToggleTodo: _toggleTodo,
-                onAssignReferenceToTab: _assignReferenceToTab,
-                onAddReferenceToTodo: _addReferenceToTodo,
-                interactionMode: _interactionMode,
-                selectedReferenceIds: _selectedReferenceIds,
-                onSetInteractionMode: _setInteractionMode,
-                onToggleSelection: _toggleSelection,
-                onMoveReferenceToTarget: _moveReferenceToTarget,
-                onOpenReframe: _openReframe,
-                onOpenCanvas: _openCanvas,
-                onOpenCamera: _openCameraWithoutReference,
-                tabScrollController: _tabScrollController,
-                tabStripKey: _tabStripKey,
-                onMoveDragUpdate: _autoScrollTabsForDrag,
-                onToggleCompleted: () => setState(
-                  () => _showCompletedTodos = !_showCompletedTodos,
-                ),
-                referenceImageBuilder: widget.referenceImageBuilder,
+              body: Stack(
+                children: [
+                  _ConceptScrollView(
+                    concept: _concept,
+                    detail: detail,
+                    activeTabKey: _validatedActiveTabKey(detail.tabs),
+                    showCompletedTodos: _showCompletedTodos,
+                    entries: entries,
+                    onOpenPhoto: _openViewer,
+                    onEdit: widget.editorBuilder == null ? null : _openEditor,
+                    onRemoveReference: _removeReference,
+                    onReplaceReference: (reference) =>
+                        _replaceReference(reference, allPhotos),
+                    onSelectTab: (key) => _selectTab(key, detail.tabs),
+                    onCreateTab: _createTab,
+                    onDeleteTab: _deleteTab,
+                    onToggleTodo: _toggleTodo,
+                    onAssignReferenceToTab: _assignReferenceToTab,
+                    onAddReferenceToTodo: _addReferenceToTodo,
+                    interactionMode: _interactionMode,
+                    selectedReferenceIds: _selectedReferenceIds,
+                    onSetInteractionMode: _setInteractionMode,
+                    onToggleSelection: _toggleSelection,
+                    onMoveReferenceToTarget: _moveReferenceToTarget,
+                    activeReframeReferenceId: _activeReframeReferenceId,
+                    reframeDrafts: _reframeDrafts,
+                    onBeginReframe: _beginReframe,
+                    onUpdateReframe: _updateReframe,
+                    onCommitReframe: _commitReframe,
+                    onOpenCanvas: _openCanvas,
+                    onOpenCamera: _openCameraWithoutReference,
+                    tabScrollController: _tabScrollController,
+                    tabStripKey: _tabStripKey,
+                    onMoveDragUpdate: _autoScrollTabsForDrag,
+                    onToggleCompleted: () => setState(
+                      () => _showCompletedTodos = !_showCompletedTodos,
+                    ),
+                    referenceImageBuilder: widget.referenceImageBuilder,
+                  ),
+                  if (_selectedReferenceIds.isNotEmpty)
+                    Positioned(
+                      left: 16,
+                      right: 16,
+                      bottom: 16,
+                      child: _ConceptSelectionPopover(
+                        count: _selectedReferenceIds.length,
+                        onClear: _clearSelection,
+                        onAddToTodo: _addSelectedToTodo,
+                      ),
+                    ),
+                ],
               ),
             );
           },
@@ -526,7 +606,11 @@ class _ConceptScrollView extends StatelessWidget {
     required this.onSetInteractionMode,
     required this.onToggleSelection,
     required this.onMoveReferenceToTarget,
-    required this.onOpenReframe,
+    required this.activeReframeReferenceId,
+    required this.reframeDrafts,
+    required this.onBeginReframe,
+    required this.onUpdateReframe,
+    required this.onCommitReframe,
     required this.onOpenCanvas,
     required this.onOpenCamera,
     required this.tabScrollController,
@@ -562,8 +646,12 @@ class _ConceptScrollView extends StatelessWidget {
   final ValueChanged<ConceptReference> onToggleSelection;
   final Future<void> Function(ConceptReference reference, _MoveTarget target)
       onMoveReferenceToTarget;
-  final Future<void> Function(ConceptReference reference, Photo photo)
-      onOpenReframe;
+  final String? activeReframeReferenceId;
+  final Map<String, NormalizedFrame> reframeDrafts;
+  final ValueChanged<ConceptReference> onBeginReframe;
+  final void Function(ConceptReference reference, NormalizedFrame frame)
+      onUpdateReframe;
+  final Future<void> Function(String referenceId) onCommitReframe;
   final ValueChanged<String> onOpenCanvas;
   final VoidCallback onOpenCamera;
   final ScrollController tabScrollController;
@@ -694,7 +782,12 @@ class _ConceptScrollView extends StatelessWidget {
               itemBuilder: (context, index) {
                 final entry = visibleEntries[index];
                 final photo = entry.photo;
-                final todo = tabData.todoByReferenceId[entry.reference.id];
+                // A To-do relation is intentionally a separate Concept
+                // entity. Its completion UI only exists in the To-do tab;
+                // All and named tabs remain clean reference galleries.
+                final todo = activeTabKey == ConceptTabKey.todo
+                    ? tabData.todoByReferenceId[entry.reference.id]
+                    : null;
                 return _ReferenceCard(
                   key: Key('concept-reference-${entry.reference.id}'),
                   entry: entry,
@@ -730,9 +823,13 @@ class _ConceptScrollView extends StatelessWidget {
                     tabs: detail.tabs,
                     onMove: onMoveReferenceToTarget,
                   ),
-                  onReframe: photo == null
-                      ? null
-                      : () => onOpenReframe(entry.reference, photo),
+                  reframeActive: activeReframeReferenceId == entry.reference.id,
+                  reframeFrame: reframeDrafts[entry.reference.id] ??
+                      entry.reference.frame,
+                  onBeginReframe: () => onBeginReframe(entry.reference),
+                  onUpdateReframe: (frame) =>
+                      onUpdateReframe(entry.reference, frame),
+                  onCommitReframe: () => onCommitReframe(entry.reference.id),
                   onMoveDragUpdate: onMoveDragUpdate,
                   imageBuilder: referenceImageBuilder,
                 );
@@ -1051,7 +1148,7 @@ class _ConceptTabChip extends StatelessWidget {
   }
 }
 
-class _ReferenceCard extends StatelessWidget {
+class _ReferenceCard extends StatefulWidget {
   const _ReferenceCard({
     super.key,
     required this.entry,
@@ -1070,7 +1167,11 @@ class _ReferenceCard extends StatelessWidget {
     required this.selectionActive,
     required this.onSelect,
     required this.onMoveFallback,
-    required this.onReframe,
+    required this.reframeActive,
+    required this.reframeFrame,
+    required this.onBeginReframe,
+    required this.onUpdateReframe,
+    required this.onCommitReframe,
     required this.onMoveDragUpdate,
   });
 
@@ -1090,55 +1191,110 @@ class _ReferenceCard extends StatelessWidget {
   final bool selectionActive;
   final VoidCallback onSelect;
   final VoidCallback onMoveFallback;
-  final VoidCallback? onReframe;
+  final bool reframeActive;
+  final NormalizedFrame reframeFrame;
+  final VoidCallback onBeginReframe;
+  final ValueChanged<NormalizedFrame> onUpdateReframe;
+  final Future<void> Function() onCommitReframe;
   final ValueChanged<Offset> onMoveDragUpdate;
+
+  @override
+  State<_ReferenceCard> createState() => _ReferenceCardState();
+}
+
+class _ReferenceCardState extends State<_ReferenceCard> {
+  late double _gestureStartScale;
+  late double _gestureStartOffsetX;
+  late double _gestureStartOffsetY;
+
+  void _startReframeGesture() {
+    _gestureStartScale = widget.reframeFrame.scale;
+    _gestureStartOffsetX = widget.reframeFrame.offsetX;
+    _gestureStartOffsetY = widget.reframeFrame.offsetY;
+  }
+
+  void _updateReframeGesture(ScaleUpdateDetails details, Size size) {
+    widget.onUpdateReframe(NormalizedFrame.validated(
+      cropLeft: widget.reframeFrame.cropLeft,
+      cropTop: widget.reframeFrame.cropTop,
+      cropRight: widget.reframeFrame.cropRight,
+      cropBottom: widget.reframeFrame.cropBottom,
+      scale: (_gestureStartScale * details.scale).clamp(1.0, 4.0).toDouble(),
+      offsetX:
+          (_gestureStartOffsetX + details.focalPointDelta.dx / (size.width / 2))
+              .clamp(-1.0, 1.0)
+              .toDouble(),
+      offsetY: (_gestureStartOffsetY +
+              details.focalPointDelta.dy / (size.height / 2))
+          .clamp(-1.0, 1.0)
+          .toDouble(),
+    ));
+  }
 
   @override
   Widget build(BuildContext context) {
     final colors = context.appThemeColors;
-    final photo = entry.photo;
+    final photo = widget.entry.photo;
     final unavailable = _UnavailableReference(
       colors: colors,
-      onRemove: onRemove,
-      onReplace: onReplace,
+      onRemove: widget.onRemove,
+      onReplace: widget.onReplace,
     );
-    final effectiveTap =
-        interactionMode == _ConceptInteractionMode.select && selectionActive
-            ? onSelect
-            : onTap;
+    final effectiveTap = widget.reframeActive
+        ? () => unawaited(widget.onCommitReframe())
+        : widget.interactionMode == _ConceptInteractionMode.select &&
+                widget.selectionActive
+            ? widget.onSelect
+            : widget.onTap;
     final card = Semantics(
-      button: entry.isAvailable,
-      label: entry.isAvailable ? 'Open reference' : 'Unavailable reference',
+      button: widget.entry.isAvailable,
+      label:
+          widget.entry.isAvailable ? 'Open reference' : 'Unavailable reference',
       child: Material(
         color: colors.surfaceAlt,
         borderRadius: BorderRadius.circular(10),
         clipBehavior: Clip.antiAlias,
         child: SizedBox(
-          height: height,
+          height: widget.height,
           child: Stack(
             fit: StackFit.expand,
             children: [
               GestureDetector(
-                key: Key('open-concept-reference-${entry.reference.id}'),
+                key: Key('open-concept-reference-${widget.entry.reference.id}'),
                 behavior: HitTestBehavior.opaque,
                 onTap: effectiveTap,
-                onLongPress: interactionMode == _ConceptInteractionMode.select
-                    ? onSelect
-                    : interactionMode == _ConceptInteractionMode.reframe
-                        ? onReframe
+                onLongPress: widget.interactionMode ==
+                        _ConceptInteractionMode.select
+                    ? widget.onSelect
+                    : widget.interactionMode == _ConceptInteractionMode.reframe
+                        ? widget.onBeginReframe
                         : null,
-                child: !entry.isAvailable
+                onDoubleTap: widget.reframeActive
+                    ? () => widget.onUpdateReframe(NormalizedFrame.identity())
+                    : null,
+                onScaleStart:
+                    widget.reframeActive ? (_) => _startReframeGesture() : null,
+                onScaleUpdate: widget.reframeActive
+                    ? (details) => _updateReframeGesture(
+                          details,
+                          Size(
+                            (MediaQuery.sizeOf(context).width - 40) / 2,
+                            widget.height,
+                          ),
+                        )
+                    : null,
+                child: !widget.entry.isAvailable
                     ? unavailable
-                    : imageBuilder?.call(photo!, unavailable) ??
+                    : widget.imageBuilder?.call(photo!, unavailable) ??
                         _FramedReferenceImage(
                           key: Key(
-                              'concept-reference-frame-${entry.reference.id}'),
+                              'concept-reference-frame-${widget.entry.reference.id}'),
                           photo: photo!,
-                          frame: entry.reference.frame,
+                          frame: widget.reframeFrame,
                           unavailable: unavailable,
                         ),
               ),
-              if (isSelected)
+              if (widget.reframeActive)
                 const IgnorePointer(
                   child: DecoratedBox(
                     decoration: BoxDecoration(
@@ -1148,15 +1304,25 @@ class _ReferenceCard extends StatelessWidget {
                     ),
                   ),
                 ),
-              if (interactionMode == _ConceptInteractionMode.move &&
-                  entry.isAvailable)
+              if (widget.isSelected)
+                const IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      border: Border.fromBorderSide(
+                        BorderSide(color: Color(0xFF45A8EE), width: 3),
+                      ),
+                    ),
+                  ),
+                ),
+              if (widget.interactionMode == _ConceptInteractionMode.move &&
+                  widget.entry.isAvailable)
                 Positioned(
                   right: 6,
                   bottom: 6,
                   child: IconButton(
-                    key: Key('move-reference-${entry.reference.id}'),
+                    key: Key('move-reference-${widget.entry.reference.id}'),
                     tooltip: 'Move to tab…',
-                    onPressed: onMoveFallback,
+                    onPressed: widget.onMoveFallback,
                     style: IconButton.styleFrom(
                       backgroundColor: Colors.black.withValues(alpha: 0.48),
                       foregroundColor: Colors.white,
@@ -1164,29 +1330,35 @@ class _ReferenceCard extends StatelessWidget {
                     icon: const Icon(Icons.drive_file_move_outline),
                   ),
                 ),
-              if (todo?.isDone ?? false)
-                const IgnorePointer(
-                  child: ColoredBox(color: Color(0x77000000)),
+              AnimatedOpacity(
+                opacity: widget.todo?.isDone ?? false ? 1 : 0,
+                duration: MediaQuery.disableAnimationsOf(context)
+                    ? Duration.zero
+                    : const Duration(milliseconds: 140),
+                curve: Curves.easeOut,
+                child: const IgnorePointer(
+                  child: ColoredBox(color: Color(0x99000000)),
                 ),
-              if (todo != null)
+              ),
+              if (widget.todo != null)
                 Positioned(
                   right: 6,
                   top: 6,
                   child: Semantics(
                     button: true,
-                    label: todo!.isDone
+                    label: widget.todo!.isDone
                         ? 'Mark to-do not done'
                         : 'Mark to-do done',
                     child: IconButton(
-                      key: Key('concept-todo-done-${todo!.id}'),
-                      tooltip: todo!.isDone ? 'Mark not done' : 'Done',
-                      onPressed: onToggleTodo,
+                      key: Key('concept-todo-done-${widget.todo!.id}'),
+                      tooltip: widget.todo!.isDone ? 'Mark not done' : 'Done',
+                      onPressed: widget.onToggleTodo,
                       style: IconButton.styleFrom(
                         backgroundColor: Colors.black.withValues(alpha: 0.48),
                         foregroundColor: Colors.white,
                       ),
                       icon: Icon(
-                        todo!.isDone
+                        widget.todo!.isDone
                             ? Icons.check_circle
                             : Icons.check_circle_outline,
                       ),
@@ -1200,15 +1372,16 @@ class _ReferenceCard extends StatelessWidget {
                   button: true,
                   label: 'Reference actions',
                   child: IconButton(
-                    key: Key('concept-reference-actions-${entry.reference.id}'),
+                    key: Key(
+                        'concept-reference-actions-${widget.entry.reference.id}'),
                     tooltip: 'Reference actions',
                     onPressed: () => _showReferenceActions(
                       context,
-                      reference: entry.reference,
-                      tabs: tabs,
-                      hasTodo: todo != null,
-                      onAssignToTab: onAssignToTab,
-                      onAddToTodo: onAddToTodo,
+                      reference: widget.entry.reference,
+                      tabs: widget.tabs,
+                      hasTodo: widget.todo != null,
+                      onAssignToTab: widget.onAssignToTab,
+                      onAddToTodo: widget.onAddToTodo,
                     ),
                     style: IconButton.styleFrom(
                       backgroundColor: Colors.black.withValues(alpha: 0.48),
@@ -1223,18 +1396,26 @@ class _ReferenceCard extends StatelessWidget {
         ),
       ),
     );
-    if (interactionMode != _ConceptInteractionMode.move || !entry.isAvailable) {
+    if (widget.interactionMode != _ConceptInteractionMode.move ||
+        !widget.entry.isAvailable) {
       return card;
     }
     return LongPressDraggable<ConceptReference>(
-      data: entry.reference,
-      onDragUpdate: (details) => onMoveDragUpdate(details.globalPosition),
+      data: widget.entry.reference,
+      onDragUpdate: (details) =>
+          widget.onMoveDragUpdate(details.globalPosition),
       feedback: Material(
         color: Colors.transparent,
         child: SizedBox(
           width: 132,
-          height: height * .55,
-          child: Opacity(opacity: .82, child: card),
+          height: widget.height * .55,
+          child: Opacity(
+            opacity: .82,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: Image.file(File(_pathFor(photo!)), fit: BoxFit.cover),
+            ),
+          ),
         ),
       ),
       childWhenDragging: Opacity(opacity: .35, child: card),
@@ -1635,12 +1816,69 @@ class _HeaderModeButton extends StatelessWidget {
   final VoidCallback onPressed;
 
   @override
-  Widget build(BuildContext context) => IconButton(
-        key: buttonKey,
-        tooltip: selected ? '$label mode on' : label,
-        isSelected: selected,
-        onPressed: onPressed,
-        icon: Icon(icon),
+  Widget build(BuildContext context) {
+    final colors = context.appThemeColors;
+    return IconButton(
+      key: buttonKey,
+      tooltip: selected ? '$label mode on' : label,
+      isSelected: selected,
+      onPressed: onPressed,
+      style: IconButton.styleFrom(
+        foregroundColor: selected ? colors.accent : colors.subtle,
+        backgroundColor: selected
+            ? colors.accent.withValues(alpha: .18)
+            : Colors.transparent,
+        side: selected
+            ? BorderSide(color: colors.accent.withValues(alpha: .58))
+            : null,
+      ),
+      icon: Icon(icon),
+    );
+  }
+}
+
+/// Mirrors the compact bottom action treatment used by the gallery rather
+/// than moving selection controls into the content-first header.
+class _ConceptSelectionPopover extends StatelessWidget {
+  const _ConceptSelectionPopover({
+    required this.count,
+    required this.onClear,
+    required this.onAddToTodo,
+  });
+
+  final int count;
+  final VoidCallback onClear;
+  final Future<void> Function() onAddToTodo;
+
+  @override
+  Widget build(BuildContext context) => Material(
+        color: context.appThemeColors.surfaceAlt,
+        elevation: 10,
+        borderRadius: BorderRadius.circular(18),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          child: Row(
+            children: [
+              IconButton(
+                tooltip: 'Cancel selection',
+                onPressed: onClear,
+                icon: const Icon(Icons.close),
+              ),
+              Expanded(
+                child: Text(
+                  '$count selected',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Add selected to To-do',
+                onPressed: () => unawaited(onAddToTodo()),
+                icon: const Icon(Icons.checklist_outlined),
+              ),
+            ],
+          ),
+        ),
       );
 }
 
