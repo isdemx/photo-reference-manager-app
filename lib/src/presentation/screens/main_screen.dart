@@ -365,17 +365,19 @@ class _HomeSectionTabs extends StatelessWidget {
       ),
       child: Row(
         children: [
-          const SizedBox(width: 16),
-          _HomeSectionTab(
-            label: 'FOLDERS',
-            selected: !showConcepts,
-            onTap: () => onChanged(false),
+          Expanded(
+            child: _HomeSectionTab(
+              label: 'FOLDERS',
+              selected: !showConcepts,
+              onTap: () => onChanged(false),
+            ),
           ),
-          const SizedBox(width: 26),
-          _HomeSectionTab(
-            label: 'CONCEPTS',
-            selected: showConcepts,
-            onTap: () => onChanged(true),
+          Expanded(
+            child: _HomeSectionTab(
+              label: 'CONCEPTS',
+              selected: showConcepts,
+              onTap: () => onChanged(true),
+            ),
           ),
         ],
       ),
@@ -413,8 +415,7 @@ class _HomeSectionTab extends StatelessWidget {
             child: Stack(
               alignment: Alignment.center,
               children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 1),
+                Center(
                   child: Text(
                     label,
                     style: TextStyle(
