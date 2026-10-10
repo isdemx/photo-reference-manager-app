@@ -12,10 +12,9 @@ measurements are recorded per release candidate below.
   system-gallery permission failure.
 - `flutter analyze` covers the camera persistence boundary and frozen-state
   controls.
-- Android `:app:compileDebugKotlin` must validate the MediaStore channel. At
-  hand-off it is blocked before C15 code is type-checked by the repository's
-  Kotlin 1.8 compiler / resolved Kotlin 2.1 stdlib metadata mismatch; align
-  that toolchain and rerun this check before release.
+- Android `:app:compileDebugKotlin --no-daemon --stacktrace` validates the
+  MediaStore channel and completed successfully after aligning the Kotlin
+  toolchain with the resolved AndroidX Kotlin metadata.
 - iOS device `xcodebuild` without signing validates the Photo Library channel
   and the `NSPhotoLibraryAddUsageDescription` declaration.
 
