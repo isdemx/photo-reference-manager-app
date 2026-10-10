@@ -888,6 +888,16 @@ class _ConceptScrollView extends StatelessWidget {
     );
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
+      onHorizontalDragEnd: activeReframeReferenceId == null
+          ? (details) {
+              // Canvas is the next workspace to the right of the structured
+              // gallery. Resolve only a deliberate left swipe so vertical
+              // scrolling and reference gestures keep their normal priority.
+              if ((details.primaryVelocity ?? 0) < -420) {
+                onOpenCanvas(activeTabKey);
+              }
+            }
+          : null,
       onTap: activeReframeReferenceId == null
           ? null
           : () => unawaited(onCommitReframe(activeReframeReferenceId!)),

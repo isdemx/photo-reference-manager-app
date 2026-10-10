@@ -41,6 +41,7 @@ class _ConceptCanvasScreenState extends State<ConceptCanvasScreen> {
   bool _movingInstance = false;
   bool _spacePanning = false;
   bool _studioActive = false;
+  Offset? _edgeBackSwipeStart;
   String? _selectedInstanceId;
   List<CanvasInstance> _visibleInstances = const <CanvasInstance>[];
   final Map<String, CanvasInstance> _studioInstanceOverrides =
@@ -118,6 +119,24 @@ class _ConceptCanvasScreenState extends State<ConceptCanvasScreen> {
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
+  }
+
+  void _beginEdgeBackSwipe(PointerDownEvent event) {
+    // Do not compete with the canvas pan/zoom arena. A raw left-edge gesture
+    // is a separate, familiar route-back affordance on mobile.
+    _edgeBackSwipeStart = !isMacOSDesktopPlatform && event.position.dx <= 28
+        ? event.position
+        : null;
+  }
+
+  void _finishEdgeBackSwipe(PointerUpEvent event) {
+    final start = _edgeBackSwipeStart;
+    _edgeBackSwipeStart = null;
+    if (start == null) return;
+    final delta = event.position - start;
+    if (delta.dx >= 84 && delta.dy.abs() <= 72) {
+      Navigator.of(context).maybePop();
+    }
   }
 
   Future<CanvasDocument> _ensureDocument(_CanvasData data) async {
@@ -300,69 +319,74 @@ class _ConceptCanvasScreenState extends State<ConceptCanvasScreen> {
                 ),
               ],
             ),
-            body: studioActive
-                ? _StudioWorkspace(
-                    concept: widget.concept,
-                    tabKey: widget.tabKey,
-                    concepts: data.concepts,
-                    tabs: data.tabs,
-                    selectedInstance: _selectedInstanceId == null
-                        ? null
-                        : data.instances
-                            .where((item) => item.id == _selectedInstanceId)
-                            .map((item) =>
-                                _studioInstanceOverrides[item.id] ?? item)
-                            .firstOrNull,
-                    onFit: () => _fitToContent(data.instances),
-                    onSelectConcept: (concept) {
-                      if (concept.id == widget.concept.id) return;
-                      Navigator.of(context).pushReplacement(
-                        MaterialPageRoute(
-                          builder: (_) => ConceptCanvasScreen(
-                            concept: concept,
-                            tabKey: ConceptTabKey.all,
+            body: Listener(
+              onPointerDown: _beginEdgeBackSwipe,
+              onPointerUp: _finishEdgeBackSwipe,
+              onPointerCancel: (_) => _edgeBackSwipeStart = null,
+              child: studioActive
+                  ? _StudioWorkspace(
+                      concept: widget.concept,
+                      tabKey: widget.tabKey,
+                      concepts: data.concepts,
+                      tabs: data.tabs,
+                      selectedInstance: _selectedInstanceId == null
+                          ? null
+                          : data.instances
+                              .where((item) => item.id == _selectedInstanceId)
+                              .map((item) =>
+                                  _studioInstanceOverrides[item.id] ?? item)
+                              .firstOrNull,
+                      onFit: () => _fitToContent(data.instances),
+                      onSelectConcept: (concept) {
+                        if (concept.id == widget.concept.id) return;
+                        Navigator.of(context).pushReplacement(
+                          MaterialPageRoute(
+                            builder: (_) => ConceptCanvasScreen(
+                              concept: concept,
+                              tabKey: ConceptTabKey.all,
+                            ),
                           ),
-                        ),
-                      );
-                    },
-                    onSelectTab: (tabKey) {
-                      if (tabKey == widget.tabKey) return;
-                      Navigator.of(context).pushReplacement(
-                        MaterialPageRoute(
-                          builder: (_) => ConceptCanvasScreen(
-                            concept: widget.concept,
-                            tabKey: tabKey,
+                        );
+                      },
+                      onSelectTab: (tabKey) {
+                        if (tabKey == widget.tabKey) return;
+                        Navigator.of(context).pushReplacement(
+                          MaterialPageRoute(
+                            builder: (_) => ConceptCanvasScreen(
+                              concept: widget.concept,
+                              tabKey: tabKey,
+                            ),
                           ),
-                        ),
-                      );
-                    },
-                    onUpdateSelected: (instance) async {
-                      await _saveInstance(instance);
-                      if (mounted) {
-                        setState(() {
-                          // The visible card receives this explicitly-versioned
-                          // value below. Avoid reloading a stale board snapshot
-                          // over a card with an in-flight local drag write.
-                          _studioInstanceOverrides[instance.id] = instance;
-                          _studioInstanceVersions[instance.id] =
-                              (_studioInstanceVersions[instance.id] ?? 0) + 1;
-                        });
-                      }
-                    },
-                    onRemoveSelected: (instance) => _removeInstance(instance),
-                    workspace: _buildCanvasSurface(
+                        );
+                      },
+                      onUpdateSelected: (instance) async {
+                        await _saveInstance(instance);
+                        if (mounted) {
+                          setState(() {
+                            // The visible card receives this explicitly-versioned
+                            // value below. Avoid reloading a stale board snapshot
+                            // over a card with an in-flight local drag write.
+                            _studioInstanceOverrides[instance.id] = instance;
+                            _studioInstanceVersions[instance.id] =
+                                (_studioInstanceVersions[instance.id] ?? 0) + 1;
+                          });
+                        }
+                      },
+                      onRemoveSelected: (instance) => _removeInstance(instance),
+                      workspace: _buildCanvasSurface(
+                        data,
+                        photoById,
+                        referenceById,
+                        studioActive,
+                      ),
+                    )
+                  : _buildCanvasSurface(
                       data,
                       photoById,
                       referenceById,
                       studioActive,
                     ),
-                  )
-                : _buildCanvasSurface(
-                    data,
-                    photoById,
-                    referenceById,
-                    studioActive,
-                  ),
+            ),
           );
         },
       );
