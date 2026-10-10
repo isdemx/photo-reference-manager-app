@@ -280,6 +280,29 @@ abstract class CameraZoomPreviewSession implements CameraPreviewSession {
   Future<void> setZoomLevel(double zoomLevel);
 }
 
+/// A clean, temporary still produced by the active preview session.
+///
+/// This is intentionally only a file path. C14 may paint it while the
+/// viewfinder is frozen, but it must not add it to Refma or the system gallery;
+/// C15 owns those explicit persistence paths.
+class CameraCapturedStill {
+  const CameraCapturedStill({required this.path, this.previewImage});
+
+  final String path;
+
+  /// Test/runtime preview seam. Production capture leaves this null and C14
+  /// decodes [path]; callers that already own an in-memory preview can avoid a
+  /// redundant file decode without changing what C15 eventually persists.
+  final ImageProvider? previewImage;
+}
+
+/// Optional capture capability. Keeping it separate from [CameraPreviewSession]
+/// preserves C12's lightweight lifecycle fakes and makes an unavailable shutter
+/// an honest UI state rather than a fake screenshot.
+abstract class CameraStillCaptureSession implements CameraPreviewSession {
+  Future<CameraCapturedStill> captureCleanStill();
+}
+
 abstract class CameraRuntime {
   Future<CameraAccessStatus> requestAccess();
   Future<List<CameraModuleCapabilities>> discoverModules();
@@ -430,7 +453,8 @@ class CameraPluginRuntime implements CameraRuntime {
   }
 }
 
-class _PluginCameraPreviewSession implements CameraZoomPreviewSession {
+class _PluginCameraPreviewSession
+    implements CameraZoomPreviewSession, CameraStillCaptureSession {
   const _PluginCameraPreviewSession(this.controller, this.capabilities);
 
   final CameraController controller;
@@ -444,6 +468,12 @@ class _PluginCameraPreviewSession implements CameraZoomPreviewSession {
   @override
   Future<void> setZoomLevel(double zoomLevel) =>
       controller.setZoomLevel(zoomLevel);
+
+  @override
+  Future<CameraCapturedStill> captureCleanStill() async {
+    final image = await controller.takePicture();
+    return CameraCapturedStill(path: image.path);
+  }
 
   @override
   Future<void> dispose() => controller.dispose();

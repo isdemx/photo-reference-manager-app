@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:photographers_reference_app/src/services/camera/camera_runtime.dart';
+import 'package:photographers_reference_app/src/services/camera/camera_reference_overlay.dart';
 import 'package:photographers_reference_app/src/services/camera/camera_viewfinder_controls.dart';
 import 'package:photographers_reference_app/src/services/camera/hive_camera_viewfinder_preferences.dart';
 import 'package:photographers_reference_app/src/utils/platform_utils.dart';
@@ -21,6 +23,7 @@ class CameraViewfinderScreen extends StatefulWidget {
     this.referenceContext,
     this.runtime,
     this.preferencesStore,
+    this.referenceOverlayLoader,
     this.mobilePlatformOverride,
   });
 
@@ -33,6 +36,10 @@ class CameraViewfinderScreen extends StatefulWidget {
   /// C13 persists film-format and lens-rack choices independently of any
   /// Concept. Tests can supply a memory store without platform channels.
   final CameraViewfinderPreferencesStore? preferencesStore;
+
+  /// Injectable image decode seam. Production prepares a source image once
+  /// per mode change; tests can supply an in-memory reference without files.
+  final CameraReferenceOverlayLoader? referenceOverlayLoader;
 
   /// Widget-test seam. Production always uses [isMobilePlatform].
   final bool? mobilePlatformOverride;
@@ -215,6 +222,7 @@ class _CameraViewfinderScreenState extends State<CameraViewfinderScreen>
         referenceContext: widget.referenceContext,
         preferencesStore: widget.preferencesStore ??
             const HiveCameraViewfinderPreferencesStore(),
+        referenceOverlayLoader: widget.referenceOverlayLoader,
       );
     }
     return _CameraStatusScreen(
@@ -260,6 +268,7 @@ class _LiveCameraViewfinder extends StatefulWidget {
     required this.onSelectModule,
     required this.referenceContext,
     required this.preferencesStore,
+    required this.referenceOverlayLoader,
   });
 
   final CameraPreviewSession session;
@@ -267,6 +276,7 @@ class _LiveCameraViewfinder extends StatefulWidget {
   final ValueChanged<CameraModuleCapabilities> onSelectModule;
   final CameraReferenceContext? referenceContext;
   final CameraViewfinderPreferencesStore preferencesStore;
+  final CameraReferenceOverlayLoader? referenceOverlayLoader;
 
   @override
   State<_LiveCameraViewfinder> createState() => _LiveCameraViewfinderState();
@@ -275,6 +285,21 @@ class _LiveCameraViewfinder extends StatefulWidget {
 class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
   late CameraViewfinderPreferences _preferences;
   bool _preferencesReady = false;
+  CameraReferenceOverlayMode _referenceMode = CameraReferenceOverlayMode.color;
+  CameraReferenceOverlayImage? _referenceImage;
+  bool _referenceLoading = false;
+  bool _referenceEnabled = false;
+  bool _referenceHasBeenEnabled = false;
+  bool _holdReferenceHidden = false;
+  double _referenceOpacity = 0;
+  bool _referenceFlipped = false;
+  late CameraOverlayTransform _referenceTransform;
+  CameraCapturedStill? _frozenStill;
+  CameraOverlayTransform _frozenTransform = const CameraOverlayTransform();
+  CameraOverlayTransform? _frozenTransformAtGestureStart;
+  bool _capturingStill = false;
+  int _referenceLoadGeneration = 0;
+  late final CameraReferenceOverlayCache _referenceCache;
 
   CameraModuleCapabilities get _capability => widget.session.capabilities;
 
@@ -282,7 +307,12 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
   void initState() {
     super.initState();
     _preferences = const CameraViewfinderPreferences();
+    _referenceTransform = const CameraOverlayTransform();
+    _referenceCache = CameraReferenceOverlayCache(
+      loader: widget.referenceOverlayLoader,
+    );
     _loadPreferences();
+    _loadReferenceImage();
   }
 
   @override
@@ -291,6 +321,130 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
     if (!identical(oldWidget.session, widget.session)) {
       _ensureReachableSelection();
     }
+    if (oldWidget.referenceContext != widget.referenceContext) {
+      if (oldWidget.referenceContext != null) {
+        _referenceCache.invalidate(oldWidget.referenceContext!);
+      }
+      _referenceTransform = const CameraOverlayTransform();
+      _referenceImage = null;
+      _referenceEnabled = false;
+      _referenceHasBeenEnabled = false;
+      _referenceOpacity = 0;
+      _loadReferenceImage();
+    }
+  }
+
+  Future<void> _loadReferenceImage() async {
+    final reference = widget.referenceContext;
+    if (reference == null) return;
+    final generation = ++_referenceLoadGeneration;
+    setState(() => _referenceLoading = true);
+    final image = await _referenceCache.load(reference, _referenceMode);
+    if (!mounted || generation != _referenceLoadGeneration) return;
+    setState(() {
+      _referenceLoading = false;
+      _referenceImage = image;
+      if (image == null) _referenceEnabled = false;
+    });
+  }
+
+  Future<void> _setReferenceMode(CameraReferenceOverlayMode mode) async {
+    if (_referenceMode == mode) return;
+    setState(() {
+      _referenceMode = mode;
+    });
+    await _loadReferenceImage();
+  }
+
+  void _toggleReference() {
+    if (_referenceImage == null || _referenceLoading) return;
+    setState(() {
+      if (_referenceEnabled) {
+        _referenceEnabled = false;
+      } else {
+        // 10% is a first-use default, not a floor. A photographer who chooses
+        // 0% can hide/show the reference without Refma changing that choice.
+        if (!_referenceHasBeenEnabled) _referenceOpacity = .1;
+        _referenceHasBeenEnabled = true;
+        _referenceEnabled = true;
+      }
+    });
+  }
+
+  void _resetReferenceTransform() {
+    setState(() {
+      _referenceTransform = const CameraOverlayTransform();
+    });
+  }
+
+  Future<void> _freezePreview() async {
+    final session = widget.session;
+    if (session is! CameraStillCaptureSession || _capturingStill) return;
+    setState(() => _capturingStill = true);
+    try {
+      final still = await session.captureCleanStill();
+      if (!mounted) return;
+      setState(() {
+        _frozenStill = still;
+        _frozenTransform = const CameraOverlayTransform();
+      });
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not freeze this preview.')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _capturingStill = false);
+    }
+  }
+
+  void _continueLivePreview() {
+    final still = _frozenStill;
+    setState(() {
+      _frozenStill = null;
+      _frozenTransform = const CameraOverlayTransform();
+      _frozenTransformAtGestureStart = null;
+    });
+    if (still != null) unawaited(_discardTemporaryStill(still));
+  }
+
+  Future<void> _discardTemporaryStill(CameraCapturedStill still) async {
+    // The plugin owns the clean frame until C15 offers an explicit save. Do
+    // not touch injected in-memory previews, and tolerate platform cache
+    // cleanup racing this best-effort discard.
+    if (still.previewImage != null || still.path.isEmpty) return;
+    try {
+      final file = File(still.path);
+      if (await file.exists()) await file.delete();
+    } on FileSystemException {
+      // Cache cleanup must never prevent returning to a live preview.
+    }
+  }
+
+  @override
+  void dispose() {
+    final still = _frozenStill;
+    if (still != null) unawaited(_discardTemporaryStill(still));
+    super.dispose();
+  }
+
+  void _onFrozenScaleStart(ScaleStartDetails details) {
+    if (_frozenStill == null) return;
+    _frozenTransformAtGestureStart = _frozenTransform;
+  }
+
+  void _onFrozenScaleUpdate(ScaleUpdateDetails details) {
+    final initial = _frozenTransformAtGestureStart;
+    if (_frozenStill == null || initial == null) return;
+    final size = MediaQuery.sizeOf(context);
+    setState(() {
+      _frozenTransform = CameraOverlayTransform(
+        scale: (initial.scale * details.scale).clamp(.5, 8).toDouble(),
+        offsetX: initial.offsetX + details.focalPointDelta.dx / size.width,
+        offsetY: initial.offsetY + details.focalPointDelta.dy / size.height,
+      );
+    });
   }
 
   Future<void> _loadPreferences() async {
@@ -461,14 +615,40 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
     final aspectRatio = _preferences.format.aspectRatio(
       customWindow: _preferences.customWindow,
     );
+    final hasReference = widget.referenceContext != null;
+    final frozen = _frozenStill != null;
     return Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
         child: Stack(
           children: [
             Positioned.fill(
-                child: ColoredBox(
-                    color: Colors.black, child: widget.session.buildPreview())),
+              child: _CameraReferencePreviewSurface(
+                livePreview: widget.session.buildPreview(),
+                frozenStill: _frozenStill,
+                referenceImage: _referenceImage,
+                referenceFrame: widget.referenceContext?.initialFrame,
+                referenceEnabled: _referenceEnabled,
+                referenceTemporarilyHidden: _holdReferenceHidden,
+                referenceOpacity: _referenceOpacity,
+                referenceFlipped: _referenceFlipped,
+                referenceTransform: _referenceTransform,
+                sharedFrozenTransform: _frozenTransform,
+                frozen: frozen,
+                onScaleStart: _onFrozenScaleStart,
+                onScaleUpdate: _onFrozenScaleUpdate,
+                onHoldStart: () {
+                  if (_referenceEnabled) {
+                    setState(() => _holdReferenceHidden = true);
+                  }
+                },
+                onHoldEnd: () {
+                  if (_holdReferenceHidden) {
+                    setState(() => _holdReferenceHidden = false);
+                  }
+                },
+              ),
+            ),
             Positioned.fill(
               child: IgnorePointer(
                 child: _FilmWindowGuide(aspectRatio: aspectRatio),
@@ -480,13 +660,41 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
               right: 0,
               child: _CameraTopBar(
                 module: capability,
-                hasReference: widget.referenceContext != null,
+                hasReference: hasReference,
+                referenceAvailable: _referenceImage != null,
+                referenceEnabled: _referenceEnabled,
+                referenceLoading: _referenceLoading,
+                onReference: _toggleReference,
                 formatLabel: _preferences.format == FilmWindowFormat.custom
                     ? _preferences.customWindow?.label ?? 'Custom'
                     : _preferences.format.label,
                 onFormat: _openFormatPicker,
               ),
             ),
+            if (hasReference)
+              Positioned(
+                left: 16,
+                right: 16,
+                bottom: 144,
+                child: _ReferenceOverlayControls(
+                  enabled: _referenceEnabled,
+                  loading: _referenceLoading,
+                  available: _referenceImage != null,
+                  opacity: _referenceOpacity,
+                  mode: _referenceMode,
+                  flipped: _referenceFlipped,
+                  transform: _referenceTransform,
+                  onToggle: _toggleReference,
+                  onOpacityChanged: (value) =>
+                      setState(() => _referenceOpacity = value),
+                  onMode: _setReferenceMode,
+                  onFlip: () =>
+                      setState(() => _referenceFlipped = !_referenceFlipped),
+                  onTransform: (transform) =>
+                      setState(() => _referenceTransform = transform),
+                  onResetTransform: _resetReferenceTransform,
+                ),
+              ),
             Positioned(
               left: 16,
               right: 16,
@@ -503,6 +711,30 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
                 onManageLenses: _manageLensRack,
               ),
             ),
+            Positioned(
+              right: 26,
+              bottom: 150,
+              child: Semantics(
+                button: true,
+                label: frozen ? 'Continue live preview' : 'Freeze preview',
+                child: FloatingActionButton.small(
+                  heroTag: 'concept-camera-freeze',
+                  tooltip: frozen ? 'Continue' : 'Freeze preview',
+                  onPressed: frozen
+                      ? _continueLivePreview
+                      : widget.session is CameraStillCaptureSession &&
+                              !_capturingStill
+                          ? _freezePreview
+                          : null,
+                  child: _capturingStill
+                      ? const SizedBox.square(
+                          dimension: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Icon(frozen ? Icons.play_arrow : Icons.camera),
+                ),
+              ),
+            ),
           ],
         ),
       ),
@@ -510,16 +742,360 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
   }
 }
 
+/// The preview stack deliberately has no save action. It paints a live session
+/// or one temporary clean still and, in frozen state, applies one shared
+/// transform to that still and the reference. The reference keeps its own
+/// composition transform underneath, so toggling it off/on never changes the
+/// photographer's frozen framing.
+class _CameraReferencePreviewSurface extends StatelessWidget {
+  const _CameraReferencePreviewSurface({
+    required this.livePreview,
+    required this.frozenStill,
+    required this.referenceImage,
+    required this.referenceFrame,
+    required this.referenceEnabled,
+    required this.referenceTemporarilyHidden,
+    required this.referenceOpacity,
+    required this.referenceFlipped,
+    required this.referenceTransform,
+    required this.sharedFrozenTransform,
+    required this.frozen,
+    required this.onScaleStart,
+    required this.onScaleUpdate,
+    required this.onHoldStart,
+    required this.onHoldEnd,
+  });
+
+  final Widget livePreview;
+  final CameraCapturedStill? frozenStill;
+  final CameraReferenceOverlayImage? referenceImage;
+  final CameraReferenceFrame? referenceFrame;
+  final bool referenceEnabled;
+  final bool referenceTemporarilyHidden;
+  final double referenceOpacity;
+  final bool referenceFlipped;
+  final CameraOverlayTransform referenceTransform;
+  final CameraOverlayTransform sharedFrozenTransform;
+  final bool frozen;
+  final GestureScaleStartCallback onScaleStart;
+  final GestureScaleUpdateCallback onScaleUpdate;
+  final GestureLongPressCallback onHoldStart;
+  final GestureLongPressUpCallback onHoldEnd;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+        builder: (context, constraints) {
+          final size = Size(constraints.maxWidth, constraints.maxHeight);
+          final shared = frozen
+              ? _transformedLayer(
+                  size: size,
+                  transform: sharedFrozenTransform,
+                  child: _baseAndReference(),
+                )
+              : _baseAndReference();
+          return Listener(
+            // The overlay disappears during the hold. A raw pointer-up listener
+            // remains mounted even though the image child was removed, whereas
+            // a child-only recognizer can miss the matching long-press end.
+            onPointerUp: referenceEnabled ? (_) => onHoldEnd() : null,
+            onPointerCancel: referenceEnabled ? (_) => onHoldEnd() : null,
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onLongPressStart: referenceEnabled ? (_) => onHoldStart() : null,
+              onLongPressEnd: referenceEnabled ? (_) => onHoldEnd() : null,
+              onLongPressCancel: referenceEnabled ? onHoldEnd : null,
+              onScaleStart: frozen ? onScaleStart : null,
+              onScaleUpdate: frozen ? onScaleUpdate : null,
+              child: ClipRect(child: SizedBox.expand(child: shared)),
+            ),
+          );
+        },
+      );
+
+  Widget _baseAndReference() => Stack(
+        fit: StackFit.expand,
+        children: [
+          ColoredBox(
+            color: Colors.black,
+            child: frozenStill == null
+                ? livePreview
+                : Image(
+                    image: frozenStill!.previewImage ??
+                        FileImage(File(frozenStill!.path)),
+                    key: const Key('frozen-clean-still'),
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => const ColoredBox(
+                      color: Colors.black,
+                      child: Center(
+                        child: Text(
+                          'Frozen still is unavailable.',
+                          style: TextStyle(color: Colors.white),
+                        ),
+                      ),
+                    ),
+                  ),
+          ),
+          if (referenceEnabled &&
+              !referenceTemporarilyHidden &&
+              referenceImage != null)
+            _ReferenceOverlayImage(
+              image: referenceImage!,
+              frame: referenceFrame,
+              opacity: referenceOpacity,
+              flipped: referenceFlipped,
+              transform: referenceTransform,
+            ),
+        ],
+      );
+
+  Widget _transformedLayer({
+    required Size size,
+    required CameraOverlayTransform transform,
+    required Widget child,
+  }) =>
+      Transform.translate(
+        key: const Key('frozen-shared-transform'),
+        offset: Offset(
+            transform.offsetX * size.width, transform.offsetY * size.height),
+        child: Transform.scale(scale: transform.scale, child: child),
+      );
+}
+
+class _ReferenceOverlayImage extends StatelessWidget {
+  const _ReferenceOverlayImage({
+    required this.image,
+    required this.frame,
+    required this.opacity,
+    required this.flipped,
+    required this.transform,
+  });
+
+  final CameraReferenceOverlayImage image;
+  final CameraReferenceFrame? frame;
+  final double opacity;
+  final bool flipped;
+  final CameraOverlayTransform transform;
+
+  @override
+  Widget build(BuildContext context) {
+    final geometry = CameraReferenceFrameGeometry.fromFrame(frame);
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: LayoutBuilder(
+          builder: (context, constraints) => Opacity(
+            opacity: opacity.clamp(0, 1).toDouble(),
+            child: Transform.translate(
+              key: const Key('camera-reference-frame-translation'),
+              offset: Offset(
+                (geometry.translationFactorX + transform.offsetX * .25) *
+                    constraints.maxWidth,
+                (geometry.translationFactorY + transform.offsetY * .25) *
+                    constraints.maxHeight,
+              ),
+              child: Transform.scale(
+                key: const Key('camera-reference-frame-transform'),
+                scaleX: (flipped ? -1 : 1) * transform.scale * geometry.scale,
+                scaleY: transform.scale * geometry.scale,
+                alignment: Alignment.center,
+                child: Image(
+                  image: image.provider,
+                  key: const Key('camera-reference-overlay'),
+                  fit: BoxFit.cover,
+                  filterQuality: FilterQuality.medium,
+                  errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ReferenceOverlayControls extends StatelessWidget {
+  const _ReferenceOverlayControls({
+    required this.enabled,
+    required this.loading,
+    required this.available,
+    required this.opacity,
+    required this.mode,
+    required this.flipped,
+    required this.transform,
+    required this.onToggle,
+    required this.onOpacityChanged,
+    required this.onMode,
+    required this.onFlip,
+    required this.onTransform,
+    required this.onResetTransform,
+  });
+
+  final bool enabled;
+  final bool loading;
+  final bool available;
+  final double opacity;
+  final CameraReferenceOverlayMode mode;
+  final bool flipped;
+  final CameraOverlayTransform transform;
+  final VoidCallback onToggle;
+  final ValueChanged<double> onOpacityChanged;
+  final ValueChanged<CameraReferenceOverlayMode> onMode;
+  final VoidCallback onFlip;
+  final ValueChanged<CameraOverlayTransform> onTransform;
+  final VoidCallback onResetTransform;
+
+  @override
+  Widget build(BuildContext context) => Material(
+        color: Colors.black.withValues(alpha: .64),
+        borderRadius: BorderRadius.circular(14),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Switch(
+                    value: enabled,
+                    onChanged: available && !loading ? (_) => onToggle() : null,
+                  ),
+                  Expanded(
+                    child: Text(
+                      loading
+                          ? 'Loading reference…'
+                          : available
+                              ? 'Reference visibility ${(opacity * 100).round()}%'
+                              : 'Reference unavailable',
+                      style: const TextStyle(color: Colors.white),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Reset reference alignment',
+                    onPressed: available ? onResetTransform : null,
+                    color: Colors.white,
+                    icon: const Icon(Icons.center_focus_strong),
+                  ),
+                ],
+              ),
+              if (available && enabled) ...[
+                Semantics(
+                  label: 'Reference visibility ${(opacity * 100).round()}%',
+                  child: Slider(
+                    value: opacity,
+                    onChanged: onOpacityChanged,
+                  ),
+                ),
+                Wrap(
+                  spacing: 4,
+                  children: [
+                    for (final candidate in CameraReferenceOverlayMode.values)
+                      ChoiceChip(
+                        label: Text(candidate.label),
+                        selected: candidate == mode,
+                        onSelected: (_) => onMode(candidate),
+                      ),
+                    IconButton(
+                      tooltip: 'Flip reference horizontally',
+                      color: flipped ? Colors.lightBlueAccent : Colors.white,
+                      onPressed: onFlip,
+                      icon: const Icon(Icons.flip),
+                    ),
+                  ],
+                ),
+                _ReferenceTransformControls(
+                  transform: transform,
+                  onChanged: onTransform,
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+}
+
+class _ReferenceTransformControls extends StatelessWidget {
+  const _ReferenceTransformControls({
+    required this.transform,
+    required this.onChanged,
+  });
+
+  final CameraOverlayTransform transform;
+  final ValueChanged<CameraOverlayTransform> onChanged;
+
+  @override
+  Widget build(BuildContext context) => Row(
+        children: [
+          const Text('Align', style: TextStyle(color: Colors.white70)),
+          IconButton(
+            tooltip: 'Move reference left',
+            onPressed: () => onChanged(
+              transform.copyWith(offsetX: transform.offsetX - .04),
+            ),
+            color: Colors.white,
+            icon: const Icon(Icons.chevron_left),
+          ),
+          IconButton(
+            tooltip: 'Move reference right',
+            onPressed: () => onChanged(
+              transform.copyWith(offsetX: transform.offsetX + .04),
+            ),
+            color: Colors.white,
+            icon: const Icon(Icons.chevron_right),
+          ),
+          IconButton(
+            tooltip: 'Move reference up',
+            onPressed: () => onChanged(
+              transform.copyWith(offsetY: transform.offsetY - .04),
+            ),
+            color: Colors.white,
+            icon: const Icon(Icons.keyboard_arrow_up),
+          ),
+          IconButton(
+            tooltip: 'Move reference down',
+            onPressed: () => onChanged(
+              transform.copyWith(offsetY: transform.offsetY + .04),
+            ),
+            color: Colors.white,
+            icon: const Icon(Icons.keyboard_arrow_down),
+          ),
+          IconButton(
+            tooltip: 'Zoom reference out',
+            onPressed: () => onChanged(
+              transform.copyWith(scale: (transform.scale - .1).clamp(.25, 8)),
+            ),
+            color: Colors.white,
+            icon: const Icon(Icons.remove),
+          ),
+          IconButton(
+            tooltip: 'Zoom reference in',
+            onPressed: () => onChanged(
+              transform.copyWith(scale: (transform.scale + .1).clamp(.25, 8)),
+            ),
+            color: Colors.white,
+            icon: const Icon(Icons.add),
+          ),
+        ],
+      );
+}
+
 class _CameraTopBar extends StatelessWidget {
   const _CameraTopBar({
     required this.module,
     required this.hasReference,
+    required this.referenceAvailable,
+    required this.referenceEnabled,
+    required this.referenceLoading,
+    required this.onReference,
     required this.formatLabel,
     required this.onFormat,
   });
 
   final CameraModuleCapabilities module;
   final bool hasReference;
+  final bool referenceAvailable;
+  final bool referenceEnabled;
+  final bool referenceLoading;
+  final VoidCallback onReference;
   final String formatLabel;
   final VoidCallback onFormat;
 
@@ -540,10 +1116,27 @@ class _CameraTopBar extends StatelessWidget {
           ),
           if (hasReference)
             Semantics(
-              label: 'Concept reference is attached',
-              child: const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 10),
-                child: Icon(Icons.image_outlined, color: Colors.white),
+              label: referenceLoading
+                  ? 'Loading Concept reference'
+                  : referenceAvailable
+                      ? 'Concept reference is attached'
+                      : 'Concept reference is unavailable',
+              child: IconButton(
+                tooltip: referenceAvailable
+                    ? referenceEnabled
+                        ? 'Hide reference'
+                        : 'Show reference'
+                    : 'Reference unavailable',
+                onPressed: referenceAvailable && !referenceLoading
+                    ? onReference
+                    : null,
+                color: referenceEnabled ? Colors.lightBlueAccent : Colors.white,
+                icon: referenceLoading
+                    ? const SizedBox.square(
+                        dimension: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.image_outlined),
               ),
             ),
           const SizedBox(width: 12),

@@ -8,7 +8,9 @@ import 'package:photographers_reference_app/src/presentation/screens/camera_view
 import 'package:photographers_reference_app/src/presentation/screens/photo_viewer_screen.dart';
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 import 'package:photographers_reference_app/src/services/camera/camera_runtime.dart';
+import 'package:photographers_reference_app/src/services/camera/camera_reference_overlay.dart';
 import 'package:photographers_reference_app/src/services/camera/camera_viewfinder_controls.dart';
+import 'package:image/image.dart' as image;
 
 void main() {
   final backModule = CameraModuleCapabilities(
@@ -366,7 +368,7 @@ void main() {
     expect(find.bySemanticsLabel('Film framing guide'), findsOneWidget);
   });
 
-  testWidgets('Concept handoff is indicated without inert overlay controls',
+  testWidgets('Concept handoff exposes an unavailable reference safely',
       (tester) async {
     const calibrated = CameraFovCalibration.calibrated(
       horizontalDegrees: 70,
@@ -395,11 +397,187 @@ void main() {
       ),
     ));
     await tester.pumpAndSettle();
-    expect(
-        find.bySemanticsLabel('Concept reference is attached'), findsOneWidget);
+    expect(find.bySemanticsLabel('Concept reference is unavailable'),
+        findsOneWidget);
     expect(find.text('Show reference'), findsNothing);
-    expect(find.text('Reference visibility 10%'), findsNothing);
+    expect(find.text('Reference unavailable'), findsOneWidget);
   });
+
+  testWidgets('renders a reference overlay, transforms modes and flips it',
+      (tester) async {
+    final runtime =
+        _FakeRuntime(modules: <CameraModuleCapabilities>[backModule]);
+    final modes = <CameraReferenceOverlayMode>[];
+    final provider = MemoryImage(_pngBytes());
+
+    await tester.pumpWidget(MaterialApp(
+      home: CameraViewfinderScreen(
+        runtime: runtime,
+        mobilePlatformOverride: true,
+        preferencesStore: MemoryCameraViewfinderPreferencesStore(),
+        referenceContext: const CameraReferenceContext(
+          conceptId: 'concept-1',
+          referenceId: 'reference-1',
+          photoId: 'photo-1',
+          sourcePath: '/test/reference.png',
+          initialFrame: CameraReferenceFrame(
+            cropLeft: .1,
+            cropTop: .2,
+            cropRight: .7,
+            cropBottom: .6,
+            scale: 1.5,
+            offsetX: .2,
+            offsetY: -.1,
+          ),
+        ),
+        referenceOverlayLoader: (_, mode) async {
+          modes.add(mode);
+          return CameraReferenceOverlayImage(provider);
+        },
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.byTooltip('Show reference'), findsOneWidget);
+    await tester.tap(find.byTooltip('Show reference'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('camera-reference-overlay')), findsOneWidget);
+    expect(find.text('Reference visibility 10%'), findsOneWidget);
+    final initialScale = tester.widget<Transform>(
+      find.byKey(const Key('camera-reference-frame-transform')),
+    );
+    expect(initialScale.transform.storage[0], closeTo(3.75, .0001));
+    final initialTranslation = tester.widget<Transform>(
+      find.byKey(const Key('camera-reference-frame-translation')),
+    );
+    final baselineX = initialTranslation.transform.storage[12];
+    await tester.tap(find.byTooltip('Move reference right'));
+    await tester.pump();
+    expect(
+      tester
+          .widget<Transform>(
+            find.byKey(const Key('camera-reference-frame-translation')),
+          )
+          .transform
+          .storage[12],
+      isNot(closeTo(baselineX, .0001)),
+    );
+    await tester.tap(find.byTooltip('Reset reference alignment'));
+    await tester.pump();
+    expect(
+      tester
+          .widget<Transform>(
+            find.byKey(const Key('camera-reference-frame-translation')),
+          )
+          .transform
+          .storage[12],
+      closeTo(baselineX, .0001),
+    );
+
+    final visibility = find.byType(Slider);
+    final visibilityRect = tester.getRect(visibility);
+    await tester
+        .tapAt(Offset(visibilityRect.left + 1, visibilityRect.center.dy));
+    await tester.pump();
+    expect(find.text('Reference visibility 0%'), findsOneWidget);
+    await tester.tap(find.byTooltip('Hide reference'));
+    await tester.pump();
+    await tester.tap(find.byTooltip('Show reference'));
+    await tester.pump();
+    // Ten percent is only the first-enable default: an intentional 0% level
+    // survives a hide/show toggle.
+    expect(find.text('Reference visibility 0%'), findsOneWidget);
+
+    await tester.tap(find.text('B&W'));
+    await tester.pumpAndSettle();
+    expect(modes, contains(CameraReferenceOverlayMode.blackAndWhite));
+    await tester.tap(find.byTooltip('Flip reference horizontally'));
+    await tester.pump();
+    expect(find.byTooltip('Flip reference horizontally'), findsOneWidget);
+
+    final preview = find.byKey(const Key('fake-camera-preview'));
+    final hold = await tester.startGesture(
+      tester.getTopLeft(preview) + const Offset(24, 150),
+    );
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.byKey(const Key('camera-reference-overlay')), findsNothing);
+    await hold.up();
+    await tester.pump();
+    expect(find.byKey(const Key('camera-reference-overlay')), findsOneWidget);
+  });
+
+  testWidgets(
+      'freezes exactly one clean still, shares transforms, and continues',
+      (tester) async {
+    final runtime = _FakeRuntime(
+      modules: <CameraModuleCapabilities>[backModule],
+      stillImage: MemoryImage(_pngBytes()),
+    );
+    final provider = MemoryImage(_pngBytes());
+    await tester.pumpWidget(MaterialApp(
+      home: CameraViewfinderScreen(
+        runtime: runtime,
+        mobilePlatformOverride: true,
+        preferencesStore: MemoryCameraViewfinderPreferencesStore(),
+        referenceContext: const CameraReferenceContext(
+          conceptId: 'concept-1',
+          referenceId: 'reference-1',
+          photoId: 'photo-1',
+          sourcePath: '/test/reference.png',
+        ),
+        referenceOverlayLoader: (_, __) async =>
+            CameraReferenceOverlayImage(provider),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Show reference'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Freeze preview'));
+    // FileImage can schedule a decode frame after the capture state has
+    // committed; a bounded pair of frames verifies the state machine without
+    // coupling the test to the host codec's settle behaviour.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(runtime.sessions.single.captureCalls, 1);
+    expect(find.byKey(const Key('frozen-clean-still')), findsOneWidget);
+    expect(find.byKey(const Key('camera-reference-overlay')), findsOneWidget);
+    expect(find.byKey(const Key('frozen-shared-transform')), findsOneWidget);
+
+    final frozen = find.byKey(const Key('frozen-clean-still'));
+    // Start in an unobstructed upper-left portion of the preview rather than
+    // in the reference-controls sheet layered over the lower centre.
+    final gesture = await tester.startGesture(
+      tester.getTopLeft(frozen) + const Offset(24, 150),
+    );
+    await gesture.moveBy(const Offset(24, 12));
+    await gesture.moveBy(const Offset(24, 12));
+    await tester.pump();
+    await gesture.up();
+    final sharedTransform = tester.widget<Transform>(
+      find.byKey(const Key('frozen-shared-transform')),
+    );
+    expect(sharedTransform.transform.storage[12], isNot(0));
+    expect(find.byKey(const Key('camera-reference-overlay')), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Continue'));
+    await tester.pump();
+    expect(find.byKey(const Key('frozen-clean-still')), findsNothing);
+    expect(find.byKey(const Key('fake-camera-preview')), findsOneWidget);
+    // Continue does not reset the reference visibility/state.
+    expect(find.byKey(const Key('camera-reference-overlay')), findsOneWidget);
+  });
+}
+
+Uint8List _pngBytes() {
+  final rendered = image.Image(width: 3, height: 3);
+  for (final pixel in rendered) {
+    pixel
+      ..r = 80
+      ..g = 100
+      ..b = 120;
+  }
+  return Uint8List.fromList(image.encodePng(rendered));
 }
 
 Widget _host(
@@ -431,12 +609,14 @@ class _FakeRuntime implements CameraRuntime {
     List<CameraAccessStatus>? access,
     required this.modules,
     this.disposalGate,
+    this.stillImage,
     this.startErrors = const <String, CameraRuntimeException>{},
   }) : _access = access ?? <CameraAccessStatus>[CameraAccessStatus.granted];
 
   final List<CameraAccessStatus> _access;
   final List<CameraModuleCapabilities> modules;
   final Completer<void>? disposalGate;
+  final ImageProvider? stillImage;
   final Map<String, CameraRuntimeException> startErrors;
   final List<_FakeSession> sessions = <_FakeSession>[];
   int accessCalls = 0;
@@ -459,21 +639,25 @@ class _FakeRuntime implements CameraRuntime {
     final session = _FakeSession(
       module.copyWith(minZoom: 1, maxZoom: 3),
       disposalGate: disposalGate,
+      stillImage: stillImage,
     );
     sessions.add(session);
     return session;
   }
 }
 
-class _FakeSession implements CameraZoomPreviewSession {
-  _FakeSession(this.capabilities, {this.disposalGate});
+class _FakeSession
+    implements CameraZoomPreviewSession, CameraStillCaptureSession {
+  _FakeSession(this.capabilities, {this.disposalGate, this.stillImage});
 
   @override
   final CameraModuleCapabilities capabilities;
   final Completer<void>? disposalGate;
+  final ImageProvider? stillImage;
   bool disposed = false;
   bool disposeStarted = false;
   final List<double> zoomLevels = <double>[];
+  int captureCalls = 0;
 
   @override
   Widget buildPreview() => const SizedBox(key: Key('fake-camera-preview'));
@@ -481,6 +665,15 @@ class _FakeSession implements CameraZoomPreviewSession {
   @override
   Future<void> setZoomLevel(double zoomLevel) async {
     zoomLevels.add(zoomLevel);
+  }
+
+  @override
+  Future<CameraCapturedStill> captureCleanStill() async {
+    captureCalls += 1;
+    return CameraCapturedStill(
+      path: '/not-persisted-in-widget-test.png',
+      previewImage: stillImage,
+    );
   }
 
   @override
