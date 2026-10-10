@@ -13,6 +13,7 @@ import 'package:photographers_reference_app/src/domain/repositories/concept_repo
 import 'package:photographers_reference_app/src/presentation/screens/concept_detail_screen.dart';
 import 'package:photographers_reference_app/src/presentation/theme/app_theme.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/concept_cover_image.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/floating_create_action.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/shoot_memo.dart';
 import 'package:photographers_reference_app/src/storage/concept_storage_contract.dart';
 import 'package:photographers_reference_app/src/utils/platform_utils.dart';
@@ -109,11 +110,10 @@ class _ConceptsScreenState extends State<ConceptsScreen> {
           Positioned(
             right: 16,
             bottom: 16,
-            child: FloatingActionButton.small(
+            child: FloatingCreateAction(
               key: const Key('create-concept'),
               onPressed: _openEditor,
-              tooltip: 'New Concept',
-              child: const Icon(Icons.add),
+              label: 'New Concept',
             ),
           ),
         ],

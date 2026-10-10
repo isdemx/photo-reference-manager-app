@@ -153,6 +153,7 @@ void main() {
           HiveCameraViewfinderPreferencesStore(boxResolver: () => box);
       const value = CameraViewfinderPreferences(
         format: FilmWindowFormat.custom,
+        portraitGuide: true,
         customWindow: CameraFilmWindow(widthMm: 65, heightMm: 24),
         quickLenses: <double>[35, 55],
         customLenses: <double>[55],
@@ -163,10 +164,31 @@ void main() {
       final restored = await store.load();
 
       expect(restored.format, FilmWindowFormat.custom);
+      expect(restored.portraitGuide, isTrue);
       expect(restored.customWindow!.aspectRatio, closeTo(65 / 24, .0001));
       expect(restored.quickLenses, <double>[35, 55]);
       expect(restored.customLenses, <double>[55]);
       expect(restored.selectedLensMm, 55);
+    } finally {
+      await Hive.close();
+      if (await root.exists()) await root.delete(recursive: true);
+    }
+  });
+
+  test('legacy camera preferences default to landscape guide orientation',
+      () async {
+    final root = await Directory.systemTemp.createTemp('refma-camera-prefs-');
+    try {
+      Hive.init(root.path);
+      final box = await Hive.openBox<dynamic>('legacy-camera-prefs-test');
+      await box.put('viewfinder.format', FilmWindowFormat.format4x5.name);
+      final store =
+          HiveCameraViewfinderPreferencesStore(boxResolver: () => box);
+
+      final restored = await store.load();
+
+      expect(restored.format, FilmWindowFormat.format4x5);
+      expect(restored.portraitGuide, isFalse);
     } finally {
       await Hive.close();
       if (await root.exists()) await root.delete(recursive: true);

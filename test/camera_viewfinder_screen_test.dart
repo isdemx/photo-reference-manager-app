@@ -28,6 +28,30 @@ void main() {
     sensorOrientation: 90,
   );
 
+  test('reference cover scale is the minimum scale above contain', () {
+    expect(
+      referenceCoverScaleFromContain(
+        sourceAspectRatio: 3 / 2,
+        frameAspectRatio: 4 / 5,
+      ),
+      closeTo(1.875, .0001),
+    );
+    expect(
+      referenceCoverScaleFromContain(
+        sourceAspectRatio: 4 / 5,
+        frameAspectRatio: 3 / 2,
+      ),
+      closeTo(1.875, .0001),
+    );
+    expect(
+      referenceCoverScaleFromContain(
+        sourceAspectRatio: 1,
+        frameAspectRatio: 1,
+      ),
+      1,
+    );
+  });
+
   test('unknown FOV is explicit and never invents a focal length', () {
     const calibration = CameraFovCalibration.unavailable();
 
@@ -403,6 +427,39 @@ void main() {
         findsOneWidget);
     expect(find.text('Show reference'), findsNothing);
     expect(find.text('Reference unavailable'), findsOneWidget);
+  });
+
+  testWidgets('compact camera dock does not overflow on an iPhone-sized view',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final runtime =
+        _FakeRuntime(modules: <CameraModuleCapabilities>[backModule]);
+
+    await tester.pumpWidget(MaterialApp(
+      home: CameraViewfinderScreen(
+        runtime: runtime,
+        mobilePlatformOverride: true,
+        preferencesStore: MemoryCameraViewfinderPreferencesStore(),
+        referenceContext: const CameraReferenceContext(
+          conceptId: 'concept-1',
+          referenceId: 'reference-1',
+          photoId: 'photo-1',
+          sourcePath: '/test/reference.png',
+        ),
+        referenceOverlayLoader: (_, __) async =>
+            CameraReferenceOverlayImage(MemoryImage(_pngBytes())),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.byTooltip('Show focal lengths'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.bySemanticsLabel('Film focal length slider'), findsOneWidget);
   });
 
   testWidgets('renders a reference overlay, transforms modes and flips it',

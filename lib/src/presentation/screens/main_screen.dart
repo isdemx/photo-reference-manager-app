@@ -32,6 +32,7 @@ class MainScreen extends StatefulWidget {
 class _MainScreenState extends State<MainScreen> {
   int logoTapCount = 0;
   Timer? _tapTimer;
+  final PageController _sectionPageController = PageController();
 
   String? _appVersion;
   bool _showConcepts = false;
@@ -58,7 +59,32 @@ class _MainScreenState extends State<MainScreen> {
   @override
   void dispose() {
     _tapTimer?.cancel();
+    _sectionPageController.dispose();
     super.dispose();
+  }
+
+  void _showHomeSection(BuildContext context, bool showConcepts) {
+    if (_showConcepts == showConcepts) return;
+    setState(() => _showConcepts = showConcepts);
+
+    final page = showConcepts ? 1 : 0;
+    if (!_sectionPageController.hasClients) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _sectionPageController.hasClients) {
+          _sectionPageController.jumpToPage(page);
+        }
+      });
+      return;
+    }
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _sectionPageController.jumpToPage(page);
+      return;
+    }
+    _sectionPageController.animateToPage(
+      page,
+      duration: const Duration(milliseconds: 240),
+      curve: Curves.easeOutCubic,
+    );
   }
 
   void _openSettings(BuildContext context) {
@@ -298,43 +324,64 @@ class _MainScreenState extends State<MainScreen> {
         children: [
           _HomeSectionTabs(
             showConcepts: _showConcepts,
-            onChanged: (showConcepts) {
-              setState(() => _showConcepts = showConcepts);
-            },
+            onChanged: (showConcepts) =>
+                _showHomeSection(context, showConcepts),
           ),
-          if (!_showConcepts) _buildAddCategoryButton(context),
           Expanded(
-            child: _showConcepts
-                ? const ConceptsScreen(embedded: true)
-                : isEmpty
-                    ? ListView(
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(16, 80, 16, 16),
-                            child: Column(
-                              children: [
-                                const Text(
-                                  'Welcome to Refma!\n\nUpload your first image or create a category to get started.',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(fontSize: 16),
-                                ),
-                                const SizedBox(height: 20),
-                                ElevatedButton(
-                                  onPressed: () =>
-                                      Navigator.pushNamed(context, '/upload'),
-                                  child: const Text('Upload'),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      )
-                    : ListView(
-                        children: [
-                          for (final category in categories)
-                            CategoryWidget(category: category),
-                        ],
+            child: PageView(
+              controller: _sectionPageController,
+              physics: const NeverScrollableScrollPhysics(),
+              children: [
+                KeyedSubtree(
+                  key: const PageStorageKey<String>('home-folders-page'),
+                  child: Column(
+                    children: [
+                      _buildAddCategoryButton(context),
+                      Expanded(
+                        child: isEmpty
+                            ? ListView(
+                                key: const PageStorageKey<String>(
+                                    'home-folders-empty-list'),
+                                children: [
+                                  Padding(
+                                    padding: const EdgeInsets.fromLTRB(
+                                        16, 80, 16, 16),
+                                    child: Column(
+                                      children: [
+                                        const Text(
+                                          'Welcome to Refma!\n\nUpload your first image or create a category to get started.',
+                                          textAlign: TextAlign.center,
+                                          style: TextStyle(fontSize: 16),
+                                        ),
+                                        const SizedBox(height: 20),
+                                        ElevatedButton(
+                                          onPressed: () => Navigator.pushNamed(
+                                              context, '/upload'),
+                                          child: const Text('Upload'),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : ListView(
+                                key: const PageStorageKey<String>(
+                                    'home-folders-list'),
+                                children: [
+                                  for (final category in categories)
+                                    CategoryWidget(category: category),
+                                ],
+                              ),
                       ),
+                    ],
+                  ),
+                ),
+                const KeyedSubtree(
+                  key: PageStorageKey<String>('home-concepts-page'),
+                  child: ConceptsScreen(embedded: true),
+                ),
+              ],
+            ),
           ),
         ],
       );

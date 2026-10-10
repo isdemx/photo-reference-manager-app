@@ -178,6 +178,7 @@ double nearestFilmFocalLength(Iterable<double> values, double desired) {
 class CameraViewfinderPreferences {
   const CameraViewfinderPreferences({
     this.format = FilmWindowFormat.format135,
+    this.portraitGuide = false,
     this.customWindow,
     this.quickLenses = standardFilmFocalLengths,
     this.customLenses = const <double>[],
@@ -185,6 +186,10 @@ class CameraViewfinderPreferences {
   });
 
   final FilmWindowFormat format;
+
+  /// Whether a non-square film gate is shown in its portrait orientation.
+  /// This belongs to the camera workspace, not to an individual Concept.
+  final bool portraitGuide;
   final CameraFilmWindow? customWindow;
   final List<double> quickLenses;
   final List<double> customLenses;
@@ -192,6 +197,7 @@ class CameraViewfinderPreferences {
 
   CameraViewfinderPreferences copyWith({
     FilmWindowFormat? format,
+    bool? portraitGuide,
     CameraFilmWindow? customWindow,
     bool clearCustomWindow = false,
     List<double>? quickLenses,
@@ -200,6 +206,7 @@ class CameraViewfinderPreferences {
   }) =>
       CameraViewfinderPreferences(
         format: format ?? this.format,
+        portraitGuide: portraitGuide ?? this.portraitGuide,
         customWindow:
             clearCustomWindow ? null : (customWindow ?? this.customWindow),
         quickLenses: quickLenses ?? this.quickLenses,

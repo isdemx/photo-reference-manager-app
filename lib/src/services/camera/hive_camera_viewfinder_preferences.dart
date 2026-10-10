@@ -13,6 +13,7 @@ class HiveCameraViewfinderPreferencesStore
   final Box<dynamic> Function()? boxResolver;
 
   static const _formatKey = 'viewfinder.format';
+  static const _portraitGuideKey = 'viewfinder.portraitGuide';
   static const _customWidthKey = 'viewfinder.customWindow.width';
   static const _customHeightKey = 'viewfinder.customWindow.height';
   static const _quickLensesKey = 'viewfinder.quickLenses';
@@ -40,6 +41,7 @@ class HiveCameraViewfinderPreferencesStore
         fallback: standardFilmFocalLengths);
     return CameraViewfinderPreferences(
       format: format.isEmpty ? FilmWindowFormat.format135 : format.first,
+      portraitGuide: box.get(_portraitGuideKey) == true,
       customWindow: customWindow,
       quickLenses: _upgradeLegacyDefaultRack(storedQuickLenses),
       customLenses: _readLensList(box.get(_customLensesKey)),
@@ -52,6 +54,7 @@ class HiveCameraViewfinderPreferencesStore
     final box = _box;
     await box.putAll(<String, Object?>{
       _formatKey: value.format.name,
+      _portraitGuideKey: value.portraitGuide,
       _selectedLensKey: value.selectedLensMm,
       _quickLensesKey: _writeLensList(value.quickLenses),
       _customLensesKey: _writeLensList(value.customLenses),

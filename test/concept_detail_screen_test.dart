@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart' show kLongPressTimeout;
-import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -841,6 +840,65 @@ void main() {
     await tester.tap(card);
     await tester.pump();
     expect(viewerOpened, isFalse);
+  });
+
+  testWidgets('active multiselect long press drags the selected set to a tab',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final first = _photo('batch-first', path: '/dev/null');
+    final second = _photo('batch-second', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.saveTab(ConceptTab(
+      id: 'batch-target',
+      conceptId: concept.id,
+      name: 'Batch target',
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'batch-first-reference',
+      conceptId: concept.id,
+      photoId: first.id,
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'batch-second-reference',
+      conceptId: concept.id,
+      photoId: second.id,
+      order: 1,
+    ));
+
+    await tester.pumpWidget(_app(repository, [first, second], concept));
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const Key('concept-detail-scroll')),
+      const Offset(0, -700),
+    );
+    await tester.pumpAndSettle();
+
+    final firstCard = find.byKey(
+      const Key('open-concept-reference-batch-first-reference'),
+    );
+    final secondCard = find.byKey(
+      const Key('open-concept-reference-batch-second-reference'),
+    );
+    await tester.longPress(firstCard);
+    await tester.pump();
+    await tester.tap(secondCard);
+    await tester.pump();
+
+    final drag = await tester.startGesture(tester.getCenter(firstCard));
+    await tester.pump(kLongPressTimeout + const Duration(milliseconds: 50));
+    await drag.moveTo(tester.getCenter(find.text('Batch target')));
+    await tester.pump();
+    await drag.up();
+    await tester.pumpAndSettle();
+
+    final references = await repository.getReferences(concept.id);
+    expect(references.map((reference) => reference.tabId).toSet(), {
+      'batch-target',
+    });
+    expect(find.text('2 references moved to tab'), findsOneWidget);
   });
 
   testWidgets('renders a saved frame again after reopening Concept detail',

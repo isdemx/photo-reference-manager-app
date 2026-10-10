@@ -110,7 +110,7 @@ void main() {
       expect(find.text('Quiet Motion'), findsOneWidget);
       await tester.tap(find.byKey(const Key('concept-card-quiet-motion')));
       await tester.pumpAndSettle();
-      expect(find.text('Edit Concept'), findsOneWidget);
+      expect(find.text('Edit'), findsOneWidget);
       expect(find.text('A study in stillness'), findsOneWidget);
     });
 

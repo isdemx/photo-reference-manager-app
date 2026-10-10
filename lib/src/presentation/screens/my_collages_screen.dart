@@ -16,6 +16,7 @@ import 'package:photographers_reference_app/src/presentation/widgets/macos/macos
 import 'package:photographers_reference_app/src/presentation/screens/main_screen.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/settings_dialog.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/collage_photo.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/floating_create_action.dart';
 import 'package:photographers_reference_app/src/services/navigation_history_service.dart';
 import 'package:photographers_reference_app/src/services/window_service.dart';
 import 'package:photographers_reference_app/src/presentation/theme/app_theme.dart';
@@ -512,58 +513,22 @@ class _MyCollagesScreenState extends State<MyCollagesScreen> {
                   ),
                   floatingActionButton: Padding(
                     padding: const EdgeInsets.only(right: 8, bottom: 4),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: context.appThemeColors.surface,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: context.appThemeColors.border,
-                        ),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.08),
-                            blurRadius: 18,
-                            offset: const Offset(0, 8),
-                          ),
-                        ],
-                      ),
-                      child: TextButton.icon(
-                        onPressed: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => PhotoCollageWidget(
-                                key: const ValueKey(
-                                  'new_photo_collage_widget',
-                                ),
-                                photos: [allPhotos.first],
-                                allPhotos: allPhotos,
+                    child: FloatingCreateAction(
+                      label: 'New Collage',
+                      onPressed: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => PhotoCollageWidget(
+                              key: const ValueKey(
+                                'new_photo_collage_widget',
                               ),
+                              photos: [allPhotos.first],
+                              allPhotos: allPhotos,
                             ),
-                          );
-                        },
-                        style: TextButton.styleFrom(
-                          foregroundColor: context.appThemeColors.text,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 10,
                           ),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(14),
-                          ),
-                          textStyle: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: 0.1,
-                          ),
-                        ),
-                        icon: Icon(
-                          Iconsax.add,
-                          size: 16,
-                          color: context.appThemeColors.text,
-                        ),
-                        label: const Text('New Collage'),
-                      ),
+                        );
+                      },
                     ),
                   ),
                 );
