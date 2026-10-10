@@ -92,6 +92,7 @@ void main() {
       (tester) async {
     var canvasPosition = const Offset(10, 20);
     Offset? previousGlobalFocalPoint;
+    final canvasTransform = Matrix4.identity();
 
     await tester.pumpWidget(
       Directionality(
@@ -117,10 +118,10 @@ void main() {
                       previousGlobalFocalPoint = details.focalPoint;
                     },
                     onScaleUpdate: (details) {
-                      canvasPosition += canvasDragDeltaFromGlobalFocalPoints(
-                        previousGlobalFocalPoint: previousGlobalFocalPoint!,
-                        globalFocalPoint: details.focalPoint,
-                        canvasScale: 1,
+                      canvasPosition += localDeltaFromViewportDelta(
+                        viewportDelta:
+                            details.focalPoint - previousGlobalFocalPoint!,
+                        localToViewport: canvasTransform,
                       );
                       previousGlobalFocalPoint = details.focalPoint;
                     },

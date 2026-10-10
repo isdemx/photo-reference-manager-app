@@ -1,7 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:photographers_reference_app/src/domain/entities/photo.dart';
-import 'package:photographers_reference_app/src/presentation/widgets/collage_photo.dart';
 import 'package:photographers_reference_app/src/utils/edit_build_crop_handlers.dart';
 
 void main() {
@@ -151,57 +149,71 @@ void main() {
     expect(result.bottom, initial.bottom);
   });
 
-  test('side handle hit blocks the outer photo scale gesture', () {
-    const cropPixels = Rect.fromLTRB(20, 20, 80, 80);
+  testWidgets('screen-space handles keep 44px layout at every canvas zoom',
+      (tester) async {
+    for (final canvasScale in <double>[0.5, 1, 2, 60]) {
+      final canvasTransform = Matrix4.identity()
+        ..translateByDouble(100, 100, 0, 1)
+        ..scaleByDouble(canvasScale, canvasScale, 1, 1);
+      final centers = cropHandleViewportCenters(
+        croppedSize: const Size(1, 1),
+        photoCanvasOffset: Offset.zero,
+        photoLocalTransform: Matrix4.identity(),
+        canvasToViewport: canvasTransform,
+      );
 
-    expect(
-      isCropHandleHit(const Offset(86, 50), cropPixels, hitSlop: 10),
-      isTrue,
-    );
-    expect(
-      shouldStartPhotoScaleGesture(
-        isEditing: true,
-        localPosition: const Offset(86, 50),
-        cropRect: cropPixels,
-      ),
-      isFalse,
-    );
-    expect(
-      shouldStartPhotoScaleGesture(
-        isEditing: true,
-        localPosition: const Offset(50, 50),
-        cropRect: cropPixels,
-      ),
-      isTrue,
-    );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Stack(
+              children: [
+                for (final position in CropHandlePosition.values)
+                  Positioned(
+                    left: centers[position]!.dx - cropHandleHitTargetSize / 2,
+                    top: centers[position]!.dy - cropHandleHitTargetSize / 2,
+                    child: ScreenSpaceCropHandle(
+                      position: position,
+                      rotation: 0,
+                      flipX: false,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      for (final position in CropHandlePosition.values) {
+        expect(
+          tester.getSize(find.byKey(ValueKey('crop-handle-${position.name}'))),
+          const Size.square(cropHandleHitTargetSize),
+          reason: 'canvas scale $canvasScale, handle ${position.name}',
+        );
+      }
+    }
   });
 
-  test('runtime crop overlay exposes four corners and four side handles', () {
-    final item = CollagePhotoState(
-      id: 'crop-test',
-      photo: Photo(
-        id: 'photo-test',
-        path: '/tmp/photo.jpg',
-        fileName: 'photo.jpg',
-        folderIds: [],
-        tagIds: [],
-        dateAdded: DateTime(2026),
-        sortOrder: 0,
-        mediaType: 'image',
+  testWidgets('crop handle accepts drags across its full fixed hit target',
+      (tester) async {
+    var updates = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Center(
+          child: ScreenSpaceCropHandle(
+            position: CropHandlePosition.topLeft,
+            rotation: 0,
+            flipX: false,
+            onPanUpdate: (_) => updates++,
+          ),
+        ),
       ),
-      offset: Offset.zero,
-      scale: 1.0,
-      rotation: 0.0,
-      zIndex: 0,
-      baseWidth: 100,
-      baseHeight: 100,
-      cropRect: initial,
-      isEditing: true,
     );
 
-    expect(
-      buildCropHandles(item, 100, 100, (_) {}),
-      hasLength(8),
-    );
+    final finder = find.byKey(const ValueKey('crop-handle-topLeft'));
+    final center = tester.getCenter(finder);
+    await tester.dragFrom(center + const Offset(20, 20), const Offset(15, 0));
+    await tester.pump();
+
+    expect(updates, greaterThan(0));
   });
 }

@@ -1,7 +1,75 @@
 import 'package:flutter/material.dart';
-import 'package:photographers_reference_app/src/presentation/widgets/collage_photo.dart';
 
 const double _minimumCropSize = 0.01;
+const double cropHandleHitTargetSize = 44.0;
+const double cropCornerVisualSize = 9.0;
+
+enum CropHandlePosition {
+  topLeft,
+  topRight,
+  bottomLeft,
+  bottomRight,
+  centerLeft,
+  centerRight,
+  topCenter,
+  bottomCenter,
+}
+
+const List<CropHandlePosition> cropHandlePaintOrder = <CropHandlePosition>[
+  CropHandlePosition.centerLeft,
+  CropHandlePosition.centerRight,
+  CropHandlePosition.topCenter,
+  CropHandlePosition.bottomCenter,
+  CropHandlePosition.topLeft,
+  CropHandlePosition.topRight,
+  CropHandlePosition.bottomLeft,
+  CropHandlePosition.bottomRight,
+];
+
+extension CropHandlePositionGeometry on CropHandlePosition {
+  bool get isLeft => switch (this) {
+        CropHandlePosition.topLeft ||
+        CropHandlePosition.bottomLeft ||
+        CropHandlePosition.centerLeft =>
+          true,
+        _ => false,
+      };
+
+  bool get isTop => switch (this) {
+        CropHandlePosition.topLeft ||
+        CropHandlePosition.topRight ||
+        CropHandlePosition.topCenter =>
+          true,
+        _ => false,
+      };
+
+  bool get adjustsHorizontal => switch (this) {
+        CropHandlePosition.topCenter ||
+        CropHandlePosition.bottomCenter =>
+          false,
+        _ => true,
+      };
+
+  bool get adjustsVertical => switch (this) {
+        CropHandlePosition.centerLeft ||
+        CropHandlePosition.centerRight =>
+          false,
+        _ => true,
+      };
+
+  bool get isCorner => adjustsHorizontal && adjustsVertical;
+
+  Alignment get alignment => switch (this) {
+        CropHandlePosition.topLeft => Alignment.topLeft,
+        CropHandlePosition.topRight => Alignment.topRight,
+        CropHandlePosition.bottomLeft => Alignment.bottomLeft,
+        CropHandlePosition.bottomRight => Alignment.bottomRight,
+        CropHandlePosition.centerLeft => Alignment.centerLeft,
+        CropHandlePosition.centerRight => Alignment.centerRight,
+        CropHandlePosition.topCenter => Alignment.topCenter,
+        CropHandlePosition.bottomCenter => Alignment.bottomCenter,
+      };
+}
 
 Matrix4 photoVisualTransform({
   required double width,
@@ -16,15 +84,41 @@ Matrix4 photoVisualTransform({
     ..translateByDouble(-width / 2, -height / 2, 0, 1);
 }
 
-Offset canvasDragDeltaFromGlobalFocalPoints({
-  required Offset previousGlobalFocalPoint,
-  required Offset globalFocalPoint,
-  required double canvasScale,
+/// Converts a viewport/screen-space movement vector into the local coordinate
+/// system described by [localToViewport]. Translation is intentionally
+/// cancelled so this works for arbitrary combinations of scale, rotation, and
+/// reflection.
+Offset localDeltaFromViewportDelta({
+  required Offset viewportDelta,
+  required Matrix4 localToViewport,
 }) {
-  if (!canvasScale.isFinite || canvasScale.abs() < 1e-9) {
-    return Offset.zero;
-  }
-  return (globalFocalPoint - previousGlobalFocalPoint) / canvasScale;
+  final inverse = Matrix4.tryInvert(Matrix4.copy(localToViewport));
+  if (inverse == null) return Offset.zero;
+
+  final origin = MatrixUtils.transformPoint(inverse, Offset.zero);
+  final endpoint = MatrixUtils.transformPoint(inverse, viewportDelta);
+  return endpoint - origin;
+}
+
+Map<CropHandlePosition, Offset> cropHandleViewportCenters({
+  required Size croppedSize,
+  required Offset photoCanvasOffset,
+  required Matrix4 photoLocalTransform,
+  required Matrix4 canvasToViewport,
+  Offset viewportOffset = Offset.zero,
+}) {
+  return <CropHandlePosition, Offset>{
+    for (final position in CropHandlePosition.values)
+      position: MatrixUtils.transformPoint(
+            canvasToViewport,
+            photoCanvasOffset +
+                MatrixUtils.transformPoint(
+                  photoLocalTransform,
+                  position.alignment.alongSize(croppedSize),
+                ),
+          ) +
+          viewportOffset,
+  };
 }
 
 Rect photoVisualBounds({
@@ -100,126 +194,41 @@ Rect calcCropRect(
   return Rect.fromLTRB(left, top, right, bottom);
 }
 
-bool isCropHandleHit(
-  Offset position,
-  Rect cropRect, {
-  double hitSlop = 18.0,
-}) {
-  if (cropRect.isEmpty) return false;
+class ScreenSpaceCropHandle extends StatelessWidget {
+  final CropHandlePosition position;
+  final double rotation;
+  final bool flipX;
+  final GestureDragStartCallback? onPanStart;
+  final GestureDragUpdateCallback? onPanUpdate;
+  final GestureDragEndCallback? onPanEnd;
+  final VoidCallback? onPanCancel;
 
-  final expanded = cropRect.inflate(hitSlop);
-  final withinVerticalSpan =
-      position.dy >= expanded.top && position.dy <= expanded.bottom;
-  final withinHorizontalSpan =
-      position.dx >= expanded.left && position.dx <= expanded.right;
-  final nearVerticalEdge = (position.dx - cropRect.left).abs() <= hitSlop ||
-      (position.dx - cropRect.right).abs() <= hitSlop;
-  final nearHorizontalEdge = (position.dy - cropRect.top).abs() <= hitSlop ||
-      (position.dy - cropRect.bottom).abs() <= hitSlop;
+  const ScreenSpaceCropHandle({
+    super.key,
+    required this.position,
+    required this.rotation,
+    required this.flipX,
+    this.onPanStart,
+    this.onPanUpdate,
+    this.onPanEnd,
+    this.onPanCancel,
+  });
 
-  return (nearVerticalEdge && withinVerticalSpan) ||
-      (nearHorizontalEdge && withinHorizontalSpan);
-}
-
-bool shouldStartPhotoScaleGesture({
-  required bool isEditing,
-  required Offset localPosition,
-  required Rect cropRect,
-}) {
-  return !isEditing || !isCropHandleHit(localPosition, cropRect);
-}
-
-List<Widget> buildCropHandles(
-  CollagePhotoState item,
-  double w,
-  double h,
-  void Function(Rect) onUpdateCropRect, {
-  VoidCallback? onDragStart,
-  VoidCallback? onDragEnd,
-  VoidCallback? onDragCancel,
-}) {
-  final handles = <Widget>[];
-
-  Widget cornerHandlePaint({
-    required bool isLeft,
-    required bool isTop,
-  }) {
-    return SizedBox(
-      width: 9,
-      height: 9,
-      child: CustomPaint(
-        painter: _CornerHandlePainter(
-          isLeft: isLeft,
-          isTop: isTop,
-        ),
-      ),
-    );
-  }
-
-  Widget cornerWidget({
-    required Alignment alignment,
-    required bool isLeft,
-    required bool isTop,
-  }) {
-    return Positioned.fill(
-      child: Align(
-        alignment: alignment,
-        child: GestureDetector(
-          behavior: HitTestBehavior.translucent,
-          onPanStart: (_) => onDragStart?.call(),
-          onPanUpdate: (details) {
-            final newRect = calcCropRect(
-              details.delta,
-              isLeft,
-              isTop,
-              item.cropRect,
-              w,
-              h,
-            );
-            onUpdateCropRect(newRect);
-          },
-          onPanEnd: (_) => onDragEnd?.call(),
-          onPanCancel: onDragCancel,
-          child: SizedBox(
-            width: 12,
-            height: 12,
-            child: cornerHandlePaint(isLeft: isLeft, isTop: isTop),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget edgeWidget({
-    required Alignment alignment,
-    required bool isLeft,
-    required bool isTop,
-    required bool horizontal,
-  }) {
-    return Positioned.fill(
-      child: Align(
-        alignment: alignment,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onPanStart: (_) => onDragStart?.call(),
-          onPanUpdate: (details) {
-            final newRect = calcCropRect(
-              details.delta,
-              isLeft,
-              isTop,
-              item.cropRect,
-              w,
-              h,
-              adjustHorizontal: horizontal,
-              adjustVertical: !horizontal,
-            );
-            onUpdateCropRect(newRect);
-          },
-          onPanEnd: (_) => onDragEnd?.call(),
-          onPanCancel: onDragCancel,
-          child: SizedBox(
-            width: horizontal ? 28 : 18,
-            height: horizontal ? 18 : 28,
+  @override
+  Widget build(BuildContext context) {
+    final visual = position.isCorner
+        ? SizedBox.square(
+            dimension: cropCornerVisualSize,
+            child: CustomPaint(
+              painter: _CornerHandlePainter(
+                isLeft: position.isLeft,
+                isTop: position.isTop,
+              ),
+            ),
+          )
+        : SizedBox(
+            width: position.adjustsHorizontal ? 28 : 18,
+            height: position.adjustsHorizontal ? 18 : 28,
             child: DecoratedBox(
               decoration: BoxDecoration(
                 color: Colors.transparent,
@@ -227,48 +236,36 @@ List<Widget> buildCropHandles(
                 borderRadius: BorderRadius.circular(4),
               ),
             ),
+          );
+
+    return MouseRegion(
+      cursor: position.adjustsHorizontal && !position.adjustsVertical
+          ? SystemMouseCursors.resizeLeftRight
+          : !position.adjustsHorizontal && position.adjustsVertical
+              ? SystemMouseCursors.resizeUpDown
+              : SystemMouseCursors.precise,
+      child: GestureDetector(
+        key: ValueKey('crop-handle-${position.name}'),
+        behavior: HitTestBehavior.opaque,
+        onPanStart: onPanStart,
+        onPanUpdate: onPanUpdate,
+        onPanEnd: onPanEnd,
+        onPanCancel: onPanCancel,
+        child: SizedBox.square(
+          dimension: cropHandleHitTargetSize,
+          child: Center(
+            child: Transform(
+              alignment: Alignment.center,
+              transform: Matrix4.identity()
+                ..rotateZ(rotation)
+                ..scaleByDouble(flipX ? -1.0 : 1.0, 1.0, 1.0, 1.0),
+              child: visual,
+            ),
           ),
         ),
       ),
     );
   }
-
-  // четыре угла
-  handles.add(
-      cornerWidget(alignment: Alignment.topLeft, isLeft: true, isTop: true));
-  handles.add(
-      cornerWidget(alignment: Alignment.topRight, isLeft: false, isTop: true));
-  handles.add(cornerWidget(
-      alignment: Alignment.bottomLeft, isLeft: true, isTop: false));
-  handles.add(cornerWidget(
-      alignment: Alignment.bottomRight, isLeft: false, isTop: false));
-
-  handles.add(edgeWidget(
-    alignment: Alignment.centerLeft,
-    isLeft: true,
-    isTop: false,
-    horizontal: true,
-  ));
-  handles.add(edgeWidget(
-    alignment: Alignment.centerRight,
-    isLeft: false,
-    isTop: false,
-    horizontal: true,
-  ));
-  handles.add(edgeWidget(
-    alignment: Alignment.topCenter,
-    isLeft: false,
-    isTop: true,
-    horizontal: false,
-  ));
-  handles.add(edgeWidget(
-    alignment: Alignment.bottomCenter,
-    isLeft: false,
-    isTop: false,
-    horizontal: false,
-  ));
-
-  return handles;
 }
 
 class _CornerHandlePainter extends CustomPainter {

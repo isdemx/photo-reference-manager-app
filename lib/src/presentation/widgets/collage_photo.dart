@@ -248,6 +248,64 @@ class TapDragTracker {
   }
 }
 
+const Set<PointerDeviceKind> _photoTransformGestureDevices =
+    <PointerDeviceKind>{
+  PointerDeviceKind.touch,
+  PointerDeviceKind.mouse,
+  PointerDeviceKind.stylus,
+  PointerDeviceKind.invertedStylus,
+};
+
+class _PhotoScaleGestureRecognizer extends ScaleGestureRecognizer {
+  _PhotoScaleGestureRecognizer({super.debugOwner})
+      : super(supportedDevices: _photoTransformGestureDevices);
+
+  // Flutter's ScaleGestureRecognizer accepts PointerPanZoom events regardless
+  // of supportedDevices, so reject them explicitly before the gesture starts.
+  @override
+  bool isPointerPanZoomAllowed(PointerPanZoomStartEvent event) => false;
+}
+
+class PhotoTransformGestureDetector extends StatelessWidget {
+  const PhotoTransformGestureDetector({
+    super.key,
+    required this.child,
+    this.behavior,
+    this.onScaleStart,
+    this.onScaleUpdate,
+    this.onScaleEnd,
+  });
+
+  final Widget child;
+  final HitTestBehavior? behavior;
+  final GestureScaleStartCallback? onScaleStart;
+  final GestureScaleUpdateCallback? onScaleUpdate;
+  final GestureScaleEndCallback? onScaleEnd;
+
+  @override
+  Widget build(BuildContext context) {
+    return RawGestureDetector(
+      behavior: behavior,
+      gestures: <Type, GestureRecognizerFactory>{
+        _PhotoScaleGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<_PhotoScaleGestureRecognizer>(
+          () => _PhotoScaleGestureRecognizer(debugOwner: this),
+          (recognizer) {
+            recognizer
+              ..onStart = onScaleStart
+              ..onUpdate = onScaleUpdate
+              ..onEnd = onScaleEnd
+              ..gestureSettings = MediaQuery.maybeGestureSettingsOf(
+                context,
+              );
+          },
+        ),
+      },
+      child: child,
+    );
+  }
+}
+
 /// C) Matrix / transform helpers для InteractiveViewer.
 class TransformMath {
   static double getScale(Matrix4 matrix) => matrix.getMaxScaleOnAxis();
@@ -267,10 +325,16 @@ class TransformMath {
     required double gestureScale,
     required bool itemGestureActive,
   }) {
-    if (itemGestureActive || gestureScale != 1.0 || panDelta == Offset.zero) {
+    if (itemGestureActive || panDelta == Offset.zero) {
       return current;
     }
-    return current.clone()..translateByDouble(panDelta.dx, panDelta.dy, 0, 1);
+
+    // Pointer pan deltas are expressed in viewport (screen) coordinates.
+    // Ignore the trackpad's scale component: canvas scale is slider-owned.
+    // Pre-multiply the canvas matrix so the translation is applied in that
+    // same coordinate system instead of being scaled by the canvas transform.
+    return Matrix4.translationValues(panDelta.dx, panDelta.dy, 0)
+      ..multiply(current);
   }
 
   static PhotoGestureTransform photoScaleAroundFocal({
@@ -710,6 +774,8 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
   // --- Keys ---
   final GlobalKey _collageKey = GlobalKey();
   final GlobalKey _deleteIconKey = GlobalKey();
+  final GlobalKey _viewportStackKey = GlobalKey();
+  final Map<String, GlobalKey> _textItemKeys = <String, GlobalKey>{};
 
   // --- Focus ---
   final FocusNode _focusNode = FocusNode();
@@ -823,7 +889,6 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
   bool _isItemScaleGestureActive = false;
   Offset? _itemDragLastGlobalFocalPoint;
   bool _isCropHandleGestureActive = false;
-  bool _scaleGestureBlockedByCropHandle = false;
   bool _fullscreenBottomHoverLeft = false;
   bool _fullscreenBottomHoverRight = false;
   bool _iosCollageControlsExpanded = false;
@@ -914,7 +979,6 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
       _controller.clearEditing();
       _isItemScaleGestureActive = false;
       _isCropHandleGestureActive = false;
-      _scaleGestureBlockedByCropHandle = false;
       _draggingIndex = null;
       _draggingTextItemId = null;
       _deleteHover = false;
@@ -999,6 +1063,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
   final FocusNode _textFocusNode = FocusNode();
   String? _activeTextItemId;
   bool _ignoreNextCanvasTap = false;
+  bool _textOverlayRefreshScheduled = false;
 
   Size _canvasViewportSize = Size.zero;
   static const double _videoControlsHeight = 34.0;
@@ -2673,6 +2738,16 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     });
   }
 
+  void _scheduleTextResizeOverlayRefresh() {
+    if (_textOverlayRefreshScheduled) return;
+    _textOverlayRefreshScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _textOverlayRefreshScheduled = false;
+      if (!mounted || _activeTextItemId == null) return;
+      setState(() {});
+    });
+  }
+
   void _endTextDrag(CollageTextItem item) {
     setState(() {
       if (_deleteHover && _draggingTextItemId == item.id) {
@@ -3479,6 +3554,17 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
             .map(_buildRotationSliderViewportOverlay)
             .toList(growable: false);
 
+    final cropHandleOverlays = _overviewMode
+        ? const <Widget>[]
+        : sorted
+            .where((it) => it.isEditing)
+            .expand(_buildCropHandlesViewportOverlay)
+            .toList(growable: false);
+
+    final textResizeOverlays = _overviewMode || activeText == null
+        ? const <Widget>[]
+        : _buildTextResizeViewportOverlay(activeText);
+
     return PopScope<void>(
       canPop: !Platform.isIOS || _allowIOSRoutePop,
       onPopInvokedWithResult: (didPop, result) {
@@ -3695,6 +3781,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                               _exitEditingMode();
                             },
                             child: Stack(
+                              key: _viewportStackKey,
                               children: [
                                 Positioned.fill(
                                   child: Container(color: Colors.grey[900]),
@@ -3792,6 +3879,11 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                                                           hasSelection:
                                                               _selectedDrawingStrokeIds
                                                                   .isNotEmpty,
+                                                          strokeWidth: 1.2 /
+                                                              (_collageScale ==
+                                                                      0
+                                                                  ? 1
+                                                                  : _collageScale),
                                                         ),
                                                       ),
                                                     ),
@@ -3805,14 +3897,10 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                                                         colors: _viewZoneColors,
                                                         viewportSize:
                                                             _viewportSize(),
-                                                        strokeWidth: math.max(
-                                                          1.0,
-                                                          2 /
-                                                              (_collageScale ==
-                                                                      0
-                                                                  ? 1
-                                                                  : _collageScale),
-                                                        ),
+                                                        strokeWidth: 2 /
+                                                            (_collageScale == 0
+                                                                ? 1
+                                                                : _collageScale),
                                                       ),
                                                     ),
                                                   ),
@@ -3825,8 +3913,6 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                                                           _exitViewZoneOverlay,
                                                     ),
                                                   ),
-                                                if (_showViewZoneOverlay)
-                                                  ..._buildViewZoneHandles(),
                                               ],
                                             ),
                                           ),
@@ -3837,6 +3923,10 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                                 ),
                                 ...videoOverlays,
                                 ...rotationOverlays,
+                                ...cropHandleOverlays,
+                                ...textResizeOverlays,
+                                if (_showViewZoneOverlay)
+                                  ..._buildViewZoneHandles(),
                                 if (_overviewMode)
                                   const Positioned.fill(
                                     child: ModalBarrier(
@@ -4647,6 +4737,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
         child: MouseRegion(
           cursor: SystemMouseCursors.move,
           child: Stack(
+            key: _textItemKeys.putIfAbsent(item.id, GlobalKey.new),
             clipBehavior: Clip.none,
             children: [
               SizedBox(
@@ -4720,45 +4811,13 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                       decoration: BoxDecoration(
                         border: Border.all(
                           color: Colors.white.withValues(alpha: 0.30),
-                          width: 0.6,
+                          width: 0.8 / (_collageScale == 0 ? 1 : _collageScale),
                         ),
                         borderRadius: BorderRadius.circular(3),
                       ),
                     ),
                   ),
                 ),
-              if (isActive) ...[
-                Positioned(
-                  left: -5,
-                  top: 0,
-                  bottom: 0,
-                  width: 10,
-                  child: MouseRegion(
-                    cursor: SystemMouseCursors.resizeLeftRight,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onPanUpdate: (details) =>
-                          _resizeTextItemFromLeft(item, details.delta.dx),
-                      child: const SizedBox.expand(),
-                    ),
-                  ),
-                ),
-                Positioned(
-                  right: -5,
-                  top: 0,
-                  bottom: 0,
-                  width: 10,
-                  child: MouseRegion(
-                    cursor: SystemMouseCursors.resizeLeftRight,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onPanUpdate: (details) =>
-                          _resizeTextItemFromRight(item, details.delta.dx),
-                      child: const SizedBox.expand(),
-                    ),
-                  ),
-                ),
-              ],
             ],
           ),
         ),
@@ -4837,26 +4896,9 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                     _controller.setEditing(item, true);
                   });
                 },
-                child: GestureDetector(
+                child: PhotoTransformGestureDetector(
                   behavior: HitTestBehavior.translucent,
                   onScaleStart: (details) {
-                    final cropRect = Offset.zero &
-                        Size(
-                          item.cropRect.width * w,
-                          item.cropRect.height * h,
-                        );
-                    if (item.isEditing &&
-                        !shouldStartPhotoScaleGesture(
-                          isEditing: true,
-                          localPosition: details.localFocalPoint,
-                          cropRect: cropRect,
-                        )) {
-                      _scaleGestureBlockedByCropHandle = true;
-                      _itemDragLastGlobalFocalPoint = null;
-                      item.baseCanvasFocalOnGesture = null;
-                      return;
-                    }
-                    _scaleGestureBlockedByCropHandle = false;
                     _itemDragLastGlobalFocalPoint = details.focalPoint;
                     final canvasFocalPoint =
                         _globalToCanvasPoint(details.focalPoint);
@@ -4869,8 +4911,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                   },
                   onScaleUpdate: (details) {
                     if (_controlsHover[item.id] == true) return;
-                    if (_isCropHandleGestureActive ||
-                        _scaleGestureBlockedByCropHandle) {
+                    if (_isCropHandleGestureActive) {
                       return;
                     }
 
@@ -4880,15 +4921,20 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                             details.pointerCount >= 2;
                     final previousGlobalFocalPoint =
                         _itemDragLastGlobalFocalPoint;
-                    final canvasDragDelta = previousGlobalFocalPoint == null
+                    final viewportDelta = previousGlobalFocalPoint == null
                         ? Offset.zero
-                        : canvasDragDeltaFromGlobalFocalPoints(
-                            previousGlobalFocalPoint: previousGlobalFocalPoint,
-                            globalFocalPoint: details.focalPoint,
-                            canvasScale: TransformMath.getScale(
-                              _transformationController.value,
-                            ),
-                          );
+                        : details.focalPoint - previousGlobalFocalPoint;
+                    final canvasDragDelta = localDeltaFromViewportDelta(
+                      viewportDelta: viewportDelta,
+                      localToViewport: _transformationController.value,
+                    );
+                    final photoLocalToViewport = _transformationController.value
+                        .clone()
+                      ..multiply(visualTransform);
+                    final photoLocalDragDelta = localDeltaFromViewportDelta(
+                      viewportDelta: viewportDelta,
+                      localToViewport: photoLocalToViewport,
+                    );
                     _itemDragLastGlobalFocalPoint = details.focalPoint;
 
                     setState(() {
@@ -4931,7 +4977,8 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                       }
 
                       if (item.isEditing) {
-                        item.internalOffset += details.focalPointDelta;
+                        item.internalOffset += photoLocalDragDelta;
+                        _normalizeEditingCropState(item);
                       } else {
                         item.offset += canvasDragDelta;
                         _clampItemOffset(item);
@@ -4947,10 +4994,8 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                   },
                   onScaleEnd: (_) {
                     _itemDragLastGlobalFocalPoint = null;
-                    if (_isCropHandleGestureActive ||
-                        _scaleGestureBlockedByCropHandle) {
+                    if (_isCropHandleGestureActive) {
                       _isItemScaleGestureActive = false;
-                      _scaleGestureBlockedByCropHandle = false;
                       return;
                     }
                     setState(() {
@@ -5164,37 +5209,14 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
             ),
           ),
         ),
-        if (item.isEditing) ...[
+        if (item.isEditing)
           Positioned.fill(
             child: CustomPaint(
               painter: _CropBorderPainter(
-                strokeWidth:
-                    math.max(0.5, 2 / (_collageScale == 0 ? 1 : _collageScale)),
+                strokeWidth: 2 / (_collageScale == 0 ? 1 : _collageScale),
               ),
             ),
           ),
-          ...buildCropHandles(
-            item,
-            effectiveWidth,
-            effectiveHeight,
-            (Rect newRect) => setState(() {
-              item.cropRect = newRect;
-              _normalizeEditingCropState(item);
-            }),
-            onDragStart: () {
-              _isCropHandleGestureActive = true;
-              _isItemScaleGestureActive = false;
-              _draggingIndex = null;
-              _deleteHover = false;
-            },
-            onDragEnd: () {
-              _isCropHandleGestureActive = false;
-            },
-            onDragCancel: () {
-              _isCropHandleGestureActive = false;
-            },
-          ),
-        ],
       ],
     );
   }
@@ -5283,6 +5305,141 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
         },
       ),
     );
+  }
+
+  Iterable<Widget> _buildCropHandlesViewportOverlay(
+    CollagePhotoState item,
+  ) {
+    final width = item.baseWidth * item.scale;
+    final height = item.baseHeight * item.scale;
+    final photoTransform = photoVisualTransform(
+      width: width,
+      height: height,
+      rotation: item.rotation,
+      flipX: item.flipX,
+    );
+    final topInset = isMobilePlatform && !_isFullscreen
+        ? MediaQuery.of(context).padding.top
+        : 0.0;
+    final centers = cropHandleViewportCenters(
+      croppedSize: Size(
+        width * item.cropRect.width,
+        height * item.cropRect.height,
+      ),
+      photoCanvasOffset: item.offset,
+      photoLocalTransform: photoTransform,
+      canvasToViewport: _transformationController.value,
+      viewportOffset: Offset(0, topInset),
+    );
+
+    return cropHandlePaintOrder.map((position) {
+      final center = centers[position]!;
+      return Positioned(
+        key: ValueKey('crop-handle-overlay-${item.id}-${position.name}'),
+        left: center.dx - cropHandleHitTargetSize / 2,
+        top: center.dy - cropHandleHitTargetSize / 2,
+        child: ScreenSpaceCropHandle(
+          position: position,
+          rotation: item.rotation,
+          flipX: item.flipX,
+          onPanStart: (_) {
+            _isCropHandleGestureActive = true;
+            _isItemScaleGestureActive = false;
+            _draggingIndex = null;
+            _deleteHover = false;
+          },
+          onPanUpdate: (details) {
+            final photoLocalToViewport = _transformationController.value.clone()
+              ..multiply(photoTransform);
+            final localDelta = localDeltaFromViewportDelta(
+              viewportDelta: details.delta,
+              localToViewport: photoLocalToViewport,
+            );
+            final newRect = calcCropRect(
+              localDelta,
+              position.isLeft,
+              position.isTop,
+              item.cropRect,
+              width,
+              height,
+              adjustHorizontal: position.adjustsHorizontal,
+              adjustVertical: position.adjustsVertical,
+            );
+            setState(() {
+              item.cropRect = newRect;
+              _normalizeEditingCropState(item);
+            });
+          },
+          onPanEnd: (_) => _isCropHandleGestureActive = false,
+          onPanCancel: () => _isCropHandleGestureActive = false,
+        ),
+      );
+    });
+  }
+
+  List<Widget> _buildTextResizeViewportOverlay(CollageTextItem item) {
+    final viewportBox =
+        _viewportStackKey.currentContext?.findRenderObject() as RenderBox?;
+    final textBox = _textItemKeys[item.id]?.currentContext?.findRenderObject()
+        as RenderBox?;
+    if (viewportBox == null || textBox == null || !textBox.hasSize) {
+      return const <Widget>[];
+    }
+
+    final topLeft = textBox.localToGlobal(Offset.zero, ancestor: viewportBox);
+    final bottomRight = textBox.localToGlobal(
+        textBox.size.bottomRight(Offset.zero),
+        ancestor: viewportBox);
+    final rect = Rect.fromPoints(topLeft, bottomRight);
+
+    Widget handle({required bool isLeft}) {
+      final center = isLeft ? rect.centerLeft : rect.centerRight;
+      return Positioned(
+        key: ValueKey(
+            'text-resize-handle-${item.id}-${isLeft ? 'left' : 'right'}'),
+        left: center.dx - cropHandleHitTargetSize / 2,
+        top: center.dy - cropHandleHitTargetSize / 2,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.resizeLeftRight,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onPanUpdate: (details) {
+              final canvasDelta = localDeltaFromViewportDelta(
+                viewportDelta: details.delta,
+                localToViewport: _transformationController.value,
+              );
+              if (isLeft) {
+                _resizeTextItemFromLeft(item, canvasDelta.dx);
+              } else {
+                _resizeTextItemFromRight(item, canvasDelta.dx);
+              }
+              _scheduleTextResizeOverlayRefresh();
+            },
+            child: SizedBox.square(
+              dimension: cropHandleHitTargetSize,
+              child: Center(
+                child: Container(
+                  width: 3,
+                  height: 24,
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(2),
+                    boxShadow: const <BoxShadow>[
+                      BoxShadow(color: Colors.black54, blurRadius: 2),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return <Widget>[
+      handle(isLeft: true),
+      handle(isLeft: false),
+    ];
   }
 
   double _rotationToSliderValue(double rotation) {
@@ -5547,11 +5704,6 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     final deltaScreen = screenPos - last;
     if (deltaScreen == Offset.zero) return;
 
-    final inv = Matrix4.inverted(_transformationController.value);
-    final c0 = inv.transform3(Vector3(0, 0, 0));
-    final c1 = inv.transform3(Vector3(deltaScreen.dx, deltaScreen.dy, 0));
-    final deltaCanvas = Offset(c1.x - c0.x, c1.y - c0.y);
-
     final index = _draggingViewZoneIndex!;
     final zone = _viewZones[index];
     if (zone == null) return;
@@ -5649,37 +5801,44 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
   }
 
   List<Widget> _buildViewZoneHandles() {
-    const double handleSize = 18;
+    const double visualSize = 18;
+    const double hitTargetSize = 44;
     final widgets = <Widget>[];
     for (int i = 0; i < _viewZones.length; i++) {
       final zone = _viewZones[i];
       if (zone == null) continue;
-      final rect = _zoneCanvasRect(zone);
+      final rect = _canvasRectToScreen(_zoneCanvasRect(zone));
       if (rect.isEmpty) continue;
       final color = _viewZoneColors.isEmpty
           ? Colors.white
           : _viewZoneColors[i % _viewZoneColors.length];
       widgets.add(
         Positioned(
-          left: rect.right - handleSize / 2,
-          top: rect.top - handleSize / 2,
+          left: rect.right - hitTargetSize / 2,
+          top: rect.top - hitTargetSize / 2,
           child: GestureDetector(
-            behavior: HitTestBehavior.translucent,
+            key: ValueKey('view-zone-move-handle-$i'),
+            behavior: HitTestBehavior.opaque,
             onPanStart: (d) => _startViewZoneDrag(i, d.globalPosition),
             onPanUpdate: (d) => _updateViewZoneDrag(d.globalPosition),
             onPanEnd: (_) => _endViewZoneDrag(),
-            child: Container(
-              width: handleSize,
-              height: handleSize,
-              decoration: BoxDecoration(
-                color: color,
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.white, width: 1),
-              ),
-              child: const Icon(
-                Icons.drag_indicator,
-                size: 12,
-                color: Colors.black,
+            child: SizedBox.square(
+              dimension: hitTargetSize,
+              child: Center(
+                child: Container(
+                  width: visualSize,
+                  height: visualSize,
+                  decoration: BoxDecoration(
+                    color: color,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.white, width: 1),
+                  ),
+                  child: const Icon(
+                    Icons.drag_indicator,
+                    size: 12,
+                    color: Colors.black,
+                  ),
+                ),
               ),
             ),
           ),
@@ -5687,25 +5846,31 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
       );
       widgets.add(
         Positioned(
-          left: rect.center.dx - handleSize / 2,
-          top: rect.bottom - handleSize / 2,
+          left: rect.center.dx - hitTargetSize / 2,
+          top: rect.bottom - hitTargetSize / 2,
           child: GestureDetector(
-            behavior: HitTestBehavior.translucent,
+            key: ValueKey('view-zone-resize-handle-$i'),
+            behavior: HitTestBehavior.opaque,
             onPanStart: (d) => _startViewZoneResize(i, d.globalPosition),
             onPanUpdate: (d) => _updateViewZoneResize(d.globalPosition),
             onPanEnd: (_) => _endViewZoneResize(),
-            child: Container(
-              width: handleSize,
-              height: handleSize,
-              decoration: BoxDecoration(
-                color: color.withOpacity(0.9),
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.white, width: 1),
-              ),
-              child: const Icon(
-                Icons.open_in_full,
-                size: 12,
-                color: Colors.black,
+            child: SizedBox.square(
+              dimension: hitTargetSize,
+              child: Center(
+                child: Container(
+                  width: visualSize,
+                  height: visualSize,
+                  decoration: BoxDecoration(
+                    color: color.withOpacity(0.9),
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.white, width: 1),
+                  ),
+                  child: const Icon(
+                    Icons.open_in_full,
+                    size: 12,
+                    color: Colors.black,
+                  ),
+                ),
               ),
             ),
           ),
@@ -5871,10 +6036,12 @@ class _CropBorderPainter extends CustomPainter {
 class _DrawingSelectionPainter extends CustomPainter {
   final Rect rect;
   final bool hasSelection;
+  final double strokeWidth;
 
   const _DrawingSelectionPainter({
     required this.rect,
     required this.hasSelection,
+    required this.strokeWidth,
   });
 
   @override
@@ -5899,13 +6066,15 @@ class _DrawingSelectionPainter extends CustomPainter {
       Paint()
         ..color = color.withValues(alpha: 0.9)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2,
+        ..strokeWidth = strokeWidth,
     );
   }
 
   @override
   bool shouldRepaint(covariant _DrawingSelectionPainter oldDelegate) {
-    return oldDelegate.rect != rect || oldDelegate.hasSelection != hasSelection;
+    return oldDelegate.rect != rect ||
+        oldDelegate.hasSelection != hasSelection ||
+        oldDelegate.strokeWidth != strokeWidth;
   }
 }
 
