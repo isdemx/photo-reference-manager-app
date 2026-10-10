@@ -826,28 +826,39 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
     return Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
+        bottom: false,
         child: Stack(
           children: [
             Positioned.fill(
               child: LayoutBuilder(
                 builder: (context, constraints) {
-                  const topClearance = 72.0;
-                  const lensRackHeight = 60.0;
-                  const shutterClearance = 86.0;
-                  const referenceReserve = 112.0;
+                  // The controls are a fixed bottom dock, not part of the
+                  // format-dependent viewfinder flow. This keeps the lens
+                  // rail and reference panel anchored when a wide 3:2 frame
+                  // is selected, while giving the frame the entire width.
+                  const topClearance = 56.0;
+                  const lensRackHeight = 45.0;
+                  const shutterClearance = 70.0;
+                  const referenceHeight = 92.0;
+                  const referenceGap = 8.0;
+                  const guideGap = 8.0;
+                  const referenceBottom = 74.0;
+                  final lensBottom = hasReference
+                      ? referenceBottom + referenceHeight + referenceGap
+                      : shutterClearance + 6;
+                  final guideBottom = lensBottom + lensRackHeight + guideGap;
                   final guide = fittedFilmWindow(
-                    availableWidth: constraints.maxWidth - 8,
-                    availableHeight: constraints.maxHeight -
-                        topClearance -
-                        lensRackHeight -
-                        shutterClearance -
-                        (hasReference ? referenceReserve : 12),
+                    availableWidth: constraints.maxWidth,
+                    availableHeight:
+                        constraints.maxHeight - topClearance - guideBottom,
                     aspectRatio: aspectRatio,
                   );
                   final guideLeft = (constraints.maxWidth - guide.width) / 2;
                   final guideTop = topClearance;
-                  final lensTop = guideTop + guide.height + 9;
-                  final referenceTop = lensTop + lensRackHeight + 8;
+                  final lensTop =
+                      constraints.maxHeight - lensBottom - lensRackHeight;
+                  final referenceTop =
+                      constraints.maxHeight - referenceBottom - referenceHeight;
                   return Stack(
                     children: [
                       Positioned(
@@ -929,6 +940,7 @@ class _LiveCameraViewfinderState extends State<_LiveCameraViewfinder> {
                           left: 10,
                           right: 10,
                           top: referenceTop,
+                          height: referenceHeight,
                           child: _ReferenceOverlayControls(
                             loading: _referenceLoading,
                             available: _referenceImage != null,
@@ -1234,7 +1246,16 @@ class _ReferenceOverlayImage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final geometry = CameraReferenceFrameGeometry.fromFrame(frame);
+    // Contain is literal: the complete source image must be visible inside
+    // the currently selected film window. A saved gallery crop only applies
+    // to Cover, where filling the frame is the requested behavior.
+    final geometry = usesCover
+        ? CameraReferenceFrameGeometry.fromFrame(frame)
+        : const CameraReferenceFrameGeometry(
+            scale: 1,
+            translationFactorX: 0,
+            translationFactorY: 0,
+          );
     return Positioned.fill(
       child: IgnorePointer(
         child: LayoutBuilder(
@@ -1253,12 +1274,14 @@ class _ReferenceOverlayImage extends StatelessWidget {
                 scaleX: (flipped ? -1 : 1) * transform.scale * geometry.scale,
                 scaleY: transform.scale * geometry.scale,
                 alignment: Alignment.center,
-                child: Image(
-                  image: image.provider,
-                  key: const Key('camera-reference-overlay'),
-                  fit: usesCover ? BoxFit.cover : BoxFit.contain,
-                  filterQuality: FilterQuality.medium,
-                  errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                child: SizedBox.expand(
+                  child: Image(
+                    image: image.provider,
+                    key: const Key('camera-reference-overlay'),
+                    fit: usesCover ? BoxFit.cover : BoxFit.contain,
+                    filterQuality: FilterQuality.medium,
+                    errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                  ),
                 ),
               ),
             ),
@@ -1675,7 +1698,7 @@ class _ViewfinderControlsState extends State<_ViewfinderControls> {
                   onPointerUp: (_) => _endWheelDrag(),
                   onPointerCancel: (_) => _endWheelDrag(),
                   child: SizedBox(
-                    height: 42,
+                    height: 32,
                     child: NotificationListener<ScrollEndNotification>(
                       onNotification: (_) {
                         _snapToSelected();
@@ -1706,7 +1729,7 @@ class _ViewfinderControlsState extends State<_ViewfinderControls> {
                 IgnorePointer(
                   child: Container(
                     width: 1,
-                    height: 25,
+                    height: 20,
                     decoration: BoxDecoration(
                       color: Colors.white.withValues(alpha: .4),
                       borderRadius: BorderRadius.circular(99),
@@ -1747,7 +1770,7 @@ class _LensMark extends StatelessWidget {
                     ? Duration.zero
                     : const Duration(milliseconds: 120),
                 curve: Curves.easeOutCubic,
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
                 decoration: BoxDecoration(
                   color: selected
                       ? Colors.white.withValues(alpha: .94)
@@ -1755,7 +1778,10 @@ class _LensMark extends StatelessWidget {
                   borderRadius: BorderRadius.circular(14),
                 ),
                 child: Text(
-                  '${_formatLens(focalLength)} mm',
+                  '${_formatLens(focalLength)}mm',
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.visible,
                   style: TextStyle(
                     fontSize: selected ? 15 : 12,
                     fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
