@@ -507,4 +507,12 @@ class _TestPhotoRepository implements PhotoRepository {
     final index = _photos.indexWhere((candidate) => candidate.id == photo.id);
     if (index >= 0) _photos[index] = photo;
   }
+
+  @override
+  Future<void> updatePhotosAtomically(List<Photo> photos) async {
+    final replacements = {for (final photo in photos) photo.id: photo};
+    for (var index = 0; index < _photos.length; index++) {
+      _photos[index] = replacements[_photos[index].id] ?? _photos[index];
+    }
+  }
 }

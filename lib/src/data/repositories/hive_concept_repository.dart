@@ -204,6 +204,41 @@ class HiveConceptRepository
   }
 
   @override
+  Future<List<ConceptReference>> addReferencesAtomically(
+    List<ConceptReference> batch,
+  ) async {
+    final staged = <String, ConceptReference>{};
+    final result = <ConceptReference>[];
+    final linkedPhotoKeys = <String>{
+      for (final value in references.values)
+        '${value.conceptId}\u0000${value.photoId}',
+    };
+    for (final reference in batch) {
+      _requireConcept(reference.conceptId);
+      _validateReferenceTab(reference.conceptId, reference.tabId);
+      final linkKey = '${reference.conceptId}\u0000${reference.photoId}';
+      final existing = references.values
+          .where((value) =>
+              value.conceptId == reference.conceptId &&
+              value.photoId == reference.photoId)
+          .toList();
+      if (existing.isNotEmpty) {
+        result.add(existing.single);
+        continue;
+      }
+      if (!linkedPhotoKeys.add(linkKey) ||
+          references.containsKey(reference.id) ||
+          staged.containsKey(reference.id)) {
+        throw StateError('Duplicate Concept reference in batch');
+      }
+      staged[reference.id] = reference;
+      result.add(reference);
+    }
+    await references.putAll(staged);
+    return result;
+  }
+
+  @override
   Future<List<ConceptReference>> getReferences(String conceptId) async {
     final result = references.values
         .where((reference) => reference.conceptId == conceptId)

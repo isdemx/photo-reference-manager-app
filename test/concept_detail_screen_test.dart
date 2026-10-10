@@ -1037,6 +1037,14 @@ class _PhotoStore implements PhotoRepository {
     final index = _values.indexWhere((value) => value.id == photo.id);
     if (index >= 0) _values[index] = photo;
   }
+
+  @override
+  Future<void> updatePhotosAtomically(List<Photo> photos) async {
+    final replacements = {for (final photo in photos) photo.id: photo};
+    for (var index = 0; index < _values.length; index++) {
+      _values[index] = replacements[_values[index].id] ?? _values[index];
+    }
+  }
 }
 
 class _TagStore implements TagRepository {

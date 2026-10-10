@@ -188,6 +188,17 @@ class PhotoRepositoryImpl implements PhotoRepository {
   }
 
   @override
+  Future<void> updatePhotosAtomically(List<Photo> photos) async {
+    final ids = <String>{};
+    for (final photo in photos) {
+      if (!ids.add(photo.id)) {
+        throw ArgumentError('Photo batch contains duplicate IDs');
+      }
+    }
+    await photoBox.putAll({for (final photo in photos) photo.id: photo});
+  }
+
+  @override
   Future<void> clearTemporaryFiles() async {
     final tempDir = await getIosTemporaryDirectory();
     debugPrint('Temporary directory path: ${tempDir.path}');

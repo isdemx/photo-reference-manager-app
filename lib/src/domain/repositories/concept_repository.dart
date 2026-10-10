@@ -16,6 +16,12 @@ abstract class ConceptRepository {
 
   /// Adding an already-linked photo returns its existing reference unchanged.
   Future<ConceptReference> addReference(ConceptReference reference);
+
+  /// Validates and persists the supplied references as one all-or-nothing
+  /// operation. Existing links are returned unchanged in their input slots.
+  Future<List<ConceptReference>> addReferencesAtomically(
+    List<ConceptReference> references,
+  );
   Future<List<ConceptReference>> getReferences(String conceptId);
   Future<void> updateReference(ConceptReference reference);
   Future<void> removeReference(String referenceId);
