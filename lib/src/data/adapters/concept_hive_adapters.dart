@@ -1,4 +1,5 @@
 import 'package:hive/hive.dart';
+import 'package:photographers_reference_app/src/domain/entities/collage.dart';
 import 'package:photographers_reference_app/src/domain/entities/concept.dart';
 import 'package:photographers_reference_app/src/storage/concept_storage_contract.dart';
 
@@ -31,13 +32,15 @@ class ConceptAdapter extends TypeAdapter<Concept> {
       createdAt: fields[9] as DateTime,
       updatedAt: fields[10] as DateTime,
       lastActiveTabKey: fields[11] as String? ?? ConceptTabKey.all,
+      canvasCollages: _readCanvasCollages(fields[12]),
+      canvasSourceByTabKey: _readCanvasSources(fields[13]),
     );
   }
 
   @override
   void write(BinaryWriter writer, Concept value) {
     writer
-      ..writeByte(12)
+      ..writeByte(14)
       ..writeByte(0)
       ..write(value.id)
       ..writeByte(1)
@@ -61,8 +64,30 @@ class ConceptAdapter extends TypeAdapter<Concept> {
       ..writeByte(10)
       ..write(value.updatedAt)
       ..writeByte(11)
-      ..write(value.lastActiveTabKey);
+      ..write(value.lastActiveTabKey)
+      ..writeByte(12)
+      ..write(value.canvasCollages)
+      ..writeByte(13)
+      ..write(value.canvasSourceByTabKey);
   }
+}
+
+Map<String, Collage> _readCanvasCollages(dynamic raw) {
+  if (raw is! Map) return const <String, Collage>{};
+  return <String, Collage>{
+    for (final entry in raw.entries)
+      if (entry.key is String && entry.value is Collage)
+        entry.key as String: entry.value as Collage,
+  };
+}
+
+Map<String, String> _readCanvasSources(dynamic raw) {
+  if (raw is! Map) return const <String, String>{};
+  return <String, String>{
+    for (final entry in raw.entries)
+      if (entry.key is String && entry.value is String)
+        entry.key as String: entry.value as String,
+  };
 }
 
 class ConceptReferenceAdapter extends TypeAdapter<ConceptReference> {
@@ -78,6 +103,8 @@ class ConceptReferenceAdapter extends TypeAdapter<ConceptReference> {
       photoId: fields[2] as String,
       tabId: fields[3] as String?,
       order: fields[4] as int,
+      tabOrder: fields[14] as int?,
+      namedTabOrders: _readNamedTabOrders(fields[15]),
       frame: NormalizedFrame.validated(
         cropLeft: fields[5] as double,
         cropTop: fields[6] as double,
@@ -96,7 +123,7 @@ class ConceptReferenceAdapter extends TypeAdapter<ConceptReference> {
   void write(BinaryWriter writer, ConceptReference value) {
     final frame = value.frame;
     writer
-      ..writeByte(14)
+      ..writeByte(16)
       ..writeByte(0)
       ..write(value.id)
       ..writeByte(1)
@@ -124,8 +151,21 @@ class ConceptReferenceAdapter extends TypeAdapter<ConceptReference> {
       ..writeByte(12)
       ..write(value.note)
       ..writeByte(13)
-      ..write(value.orphanedAt);
+      ..write(value.orphanedAt)
+      ..writeByte(14)
+      ..write(value.tabOrder)
+      ..writeByte(15)
+      ..write(value.namedTabOrders);
   }
+}
+
+Map<String, int>? _readNamedTabOrders(dynamic raw) {
+  if (raw is! Map) return null;
+  return <String, int>{
+    for (final entry in raw.entries)
+      if (entry.key is String && entry.value is int)
+        entry.key as String: entry.value as int,
+  };
 }
 
 class ConceptTabAdapter extends TypeAdapter<ConceptTab> {
@@ -397,6 +437,100 @@ class ManagedMediaAssetAdapter extends TypeAdapter<ManagedMediaAsset> {
       ..write(value.relativePath)
       ..writeByte(4)
       ..write(value.createdAt);
+  }
+}
+
+class MemoTemplateAdapter extends TypeAdapter<MemoTemplate> {
+  @override
+  final int typeId = ConceptHiveTypeIds.memoTemplate;
+  @override
+  MemoTemplate read(BinaryReader reader) {
+    final fields = _fields(reader);
+    return MemoTemplate(
+      id: fields[0] as String,
+      title: fields[1] as String,
+      body: fields[2] as ShootMemo,
+      createdAt: fields[3] as DateTime,
+      updatedAt: fields[4] as DateTime,
+    );
+  }
+
+  @override
+  void write(BinaryWriter writer, MemoTemplate value) {
+    writer
+      ..writeByte(5)
+      ..writeByte(0)
+      ..write(value.id)
+      ..writeByte(1)
+      ..write(value.title)
+      ..writeByte(2)
+      ..write(value.body)
+      ..writeByte(3)
+      ..write(value.createdAt)
+      ..writeByte(4)
+      ..write(value.updatedAt);
+  }
+}
+
+class ChecklistTemplateAdapter extends TypeAdapter<ChecklistTemplate> {
+  @override
+  final int typeId = ConceptHiveTypeIds.checklistTemplate;
+  @override
+  ChecklistTemplate read(BinaryReader reader) {
+    final fields = _fields(reader);
+    return ChecklistTemplate(
+        id: fields[0] as String,
+        text: fields[1] as String,
+        createdAt: fields[2] as DateTime,
+        updatedAt: fields[3] as DateTime);
+  }
+
+  @override
+  void write(BinaryWriter writer, ChecklistTemplate value) {
+    writer
+      ..writeByte(4)
+      ..writeByte(0)
+      ..write(value.id)
+      ..writeByte(1)
+      ..write(value.text)
+      ..writeByte(2)
+      ..write(value.createdAt)
+      ..writeByte(3)
+      ..write(value.updatedAt);
+  }
+}
+
+class ConceptChecklistItemAdapter extends TypeAdapter<ConceptChecklistItem> {
+  @override
+  final int typeId = ConceptHiveTypeIds.conceptChecklistItem;
+  @override
+  ConceptChecklistItem read(BinaryReader reader) {
+    final fields = _fields(reader);
+    return ConceptChecklistItem(
+        id: fields[0] as String,
+        conceptId: fields[1] as String,
+        text: fields[2] as String,
+        order: fields[3] as int,
+        isDone: fields[4] as bool? ?? false,
+        completedAt: fields[5] as DateTime?);
+  }
+
+  @override
+  void write(BinaryWriter writer, ConceptChecklistItem value) {
+    writer
+      ..writeByte(6)
+      ..writeByte(0)
+      ..write(value.id)
+      ..writeByte(1)
+      ..write(value.conceptId)
+      ..writeByte(2)
+      ..write(value.text)
+      ..writeByte(3)
+      ..write(value.order)
+      ..writeByte(4)
+      ..write(value.isDone)
+      ..writeByte(5)
+      ..write(value.completedAt);
   }
 }
 

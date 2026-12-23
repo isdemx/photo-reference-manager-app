@@ -1,9 +1,14 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
-import 'package:flutter/gestures.dart' show kLongPressTimeout;
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, kLongPressTimeout, kSecondaryMouseButton;
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as image;
 import 'package:photographers_reference_app/src/domain/entities/concept.dart';
+import 'package:photographers_reference_app/src/domain/entities/collage.dart';
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 import 'package:photographers_reference_app/src/domain/repositories/concept_repository.dart';
 import 'package:photographers_reference_app/src/domain/repositories/in_memory_concept_repository.dart';
@@ -11,11 +16,226 @@ import 'package:photographers_reference_app/src/domain/repositories/photo_reposi
 import 'package:photographers_reference_app/src/domain/repositories/tag_repository.dart';
 import 'package:photographers_reference_app/src/presentation/bloc/photo_bloc.dart';
 import 'package:photographers_reference_app/src/presentation/bloc/tag_bloc.dart';
+import 'package:photographers_reference_app/src/presentation/drag/concept_reference_drag_payload.dart';
 import 'package:photographers_reference_app/src/presentation/screens/concept_detail_screen.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/collage_photo.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/macos/macos_ui.dart';
 import 'package:photographers_reference_app/src/services/camera/camera_runtime.dart';
 import 'package:photographers_reference_app/src/domain/entities/tag.dart';
+import 'package:photographers_reference_app/src/utils/photo_path_helper.dart';
 
 void main() {
+  testWidgets('desktop Concept Detail never shows global navigation sidebar',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 850));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    await repository.saveConcept(concept);
+    await tester.pumpWidget(_app(
+      repository,
+      const <Photo>[],
+      concept,
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(MacosSidebar), findsNothing);
+    await tester.tap(find.byKey(const Key('macos-toggle-sidebar')));
+    await tester.pumpAndSettle();
+    expect(find.byType(MacosSidebar), findsNothing);
+  });
+
+  testWidgets(
+      'desktop references drag directly and show a monochrome reorder divider',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 850));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final first = _photo('direct-drag-first', path: '/dev/null');
+    final second = _photo('direct-drag-second', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'direct-drag-first-reference',
+      conceptId: concept.id,
+      photoId: first.id,
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'direct-drag-second-reference',
+      conceptId: concept.id,
+      photoId: second.id,
+      order: 1,
+    ));
+
+    await tester.pumpWidget(_app(
+      repository,
+      [first, second],
+      concept,
+      desktopWorkspaceOverride: true,
+    ));
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const Key('concept-detail-scroll')),
+      const Offset(0, -650),
+    );
+    await tester.pumpAndSettle();
+
+    final firstCard = find.byKey(
+      const Key('open-concept-reference-direct-drag-first-reference'),
+    );
+    final secondCard = find.byKey(
+      const Key('open-concept-reference-direct-drag-second-reference'),
+    );
+    expect(
+      find.ancestor(
+        of: firstCard,
+        matching: find.byType(Draggable<ConceptReferenceDragPayload>),
+      ),
+      findsOneWidget,
+    );
+
+    final gesture = await tester.startGesture(tester.getCenter(firstCard));
+    await gesture.moveBy(const Offset(10, 0));
+    await tester.pump();
+    final secondRect = tester.getRect(secondCard);
+    await gesture.moveTo(Offset(secondRect.center.dx, secondRect.top + 4));
+    await tester.pump();
+
+    expect(
+      find.byKey(const Key(
+          'concept-reorder-divider-direct-drag-second-reference-before')),
+      findsOneWidget,
+    );
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(
+      (await repository.getReferencesForTab(concept.id, ConceptTabKey.all))
+          .map((item) => item.id),
+      <String>[
+        'direct-drag-first-reference',
+        'direct-drag-second-reference',
+      ],
+      reason: 'dropping first before second is an intentional no-op',
+    );
+  });
+
+  testWidgets('Gallery owns the Concept photo-add action', (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    await repository.saveConcept(concept);
+
+    await tester.pumpWidget(_app(repository, const <Photo>[], concept));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('concept-add-photos')), findsOneWidget);
+  });
+
+  testWidgets(
+      'desktop Canvas selector stays available after switching between populated and empty Canvases',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 850));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final concept = Concept(
+      id: 'canvas-switching-concept',
+      title: 'Canvas switching',
+      createdAt: DateTime(2026, 10, 1),
+      updatedAt: DateTime(2026, 10, 1),
+      canvasCollages: <String, Collage>{
+        ConceptTabKey.all: Collage(
+          id: 'all-canvas',
+          title: 'All',
+          backgroundColorValue: Colors.black.toARGB32(),
+          items: <CollageItem>[
+            CollageItem(
+              fileName: 'reference.jpg',
+              photoId: 'canvas-reference',
+              offsetX: 10,
+              offsetY: 10,
+              scale: 1,
+              rotation: 0,
+              baseWidth: 100,
+              baseHeight: 100,
+              internalOffsetX: 0,
+              internalOffsetY: 0,
+              brightness: 1,
+              saturation: 1,
+              temp: 0,
+              hue: 0,
+              cropRectLeft: 0,
+              cropRectTop: 0,
+              cropRectRight: 1,
+              cropRectBottom: 1,
+              zIndex: 0,
+            ),
+          ],
+          dateCreated: DateTime(2026, 10, 1),
+          dateUpdated: DateTime(2026, 10, 1),
+        ),
+        ConceptTabKey.named('empty'): Collage(
+          id: 'empty-canvas',
+          title: 'Empty',
+          backgroundColorValue: Colors.black.toARGB32(),
+          items: const <CollageItem>[],
+          dateCreated: DateTime(2026, 10, 1),
+          dateUpdated: DateTime(2026, 10, 1),
+        ),
+      },
+    );
+    final reference = _photo('canvas-reference', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.saveTab(ConceptTab(
+      id: 'empty',
+      conceptId: concept.id,
+      name: 'Empty',
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'canvas-reference-link',
+      conceptId: concept.id,
+      photoId: reference.id,
+      order: 0,
+    ));
+
+    await tester.pumpWidget(_app(
+      repository,
+      [reference],
+      concept,
+      desktopWorkspaceOverride: true,
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Canvas · All'), findsOneWidget);
+    expect(find.byKey(const Key('concept-canvas-selector')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('concept-canvas-selector')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byWidgetPredicate(
+      (widget) =>
+          widget is CheckedPopupMenuItem<String> &&
+          widget.value == ConceptTabKey.named('empty'),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Canvas · Empty'), findsOneWidget);
+    expect(find.byKey(const Key('concept-canvas-pane-header')), findsOneWidget);
+    expect(find.byKey(const Key('concept-canvas-selector')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('concept-canvas-selector')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byWidgetPredicate(
+      (widget) =>
+          widget is CheckedPopupMenuItem<String> &&
+          widget.value == ConceptTabKey.all,
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Canvas · All'), findsOneWidget);
+    expect(find.byKey(const Key('concept-canvas-pane-header')), findsOneWidget);
+    expect(find.byKey(const Key('concept-canvas-selector')), findsOneWidget);
+  });
+
   testWidgets(
       'opening a Concept reference hands its exact camera context to the viewer',
       (tester) async {
@@ -62,7 +282,8 @@ void main() {
     expect(captured!.initialFrame!.scale, 1);
   });
 
-  test('deleting a named tab only unassigns its references and retains To-dos',
+  test(
+      'deleting a named tab only unassigns its references and retains Shot list links',
       () async {
     final repository = InMemoryConceptRepository();
     final concept = _concept();
@@ -98,6 +319,7 @@ void main() {
 
   testWidgets('keeps tabs below intro and pins them while references scroll',
       (tester) async {
+    final semantics = tester.ensureSemantics();
     final repository = InMemoryConceptRepository();
     final concept = _concept();
     await repository.saveConcept(concept);
@@ -119,7 +341,12 @@ void main() {
       order: 0,
     ));
 
-    await tester.pumpWidget(_app(repository, photos, concept));
+    await tester.pumpWidget(_app(
+      repository,
+      photos,
+      concept,
+      desktopWorkspaceOverride: false,
+    ));
     await tester.pumpAndSettle();
 
     // The tabs are below the intro (cover, metadata, brief and memo) in the
@@ -137,10 +364,11 @@ void main() {
     expect(tabsIndex, greaterThan(introIndex));
 
     await tester.drag(
-        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -1000));
+        find.byKey(const Key('concept-detail-scroll')), const Offset(0, -2000));
     await tester.pumpAndSettle();
     expect(find.text('All'), findsOneWidget);
-    expect(find.text('To-do'), findsOneWidget);
+    expect(find.text('Shot list'), findsOneWidget);
+    expect(find.bySemanticsLabel(RegExp('Shot list tab')), findsOneWidget);
     expect(find.text('Poses'), findsOneWidget);
     final tabTopAfter =
         tester.getTopLeft(find.byKey(const Key('concept-sticky-tabs'))).dy;
@@ -157,6 +385,7 @@ void main() {
     // The remaining 17px in the test viewport is the browser's top inset;
     // this keeps the row immediately below the header across platforms.
     expect(tabTopAfter - headerBottom, lessThanOrEqualTo(24));
+    semantics.dispose();
   });
 
   testWidgets('uses exactly two masonry columns', (tester) async {
@@ -196,11 +425,464 @@ void main() {
     expect((secondTopLeft.dy - firstTopLeft.dy).abs(), lessThan(1));
   });
 
+  testWidgets('desktop masonry uses source ratios and contains identity frames',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final directory = Directory.systemTemp.createTempSync('concept-ratio-');
+    addTearDown(() => directory.delete(recursive: true));
+    final landscapeFile = File('${directory.path}/landscape.png');
+    final portraitFile = File('${directory.path}/portrait.png');
+    landscapeFile.writeAsBytesSync(
+      image.encodePng(image.Image(width: 400, height: 200)),
+    );
+    portraitFile.writeAsBytesSync(
+      image.encodePng(image.Image(width: 100, height: 200)),
+    );
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final landscape = _photo('natural-landscape', path: landscapeFile.path);
+    final portrait = _photo('natural-portrait', path: portraitFile.path);
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'natural-landscape-reference',
+      conceptId: concept.id,
+      photoId: landscape.id,
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'natural-portrait-reference',
+      conceptId: concept.id,
+      photoId: portrait.id,
+      order: 1,
+    ));
+
+    await tester.pumpWidget(_app(
+      repository,
+      [landscape, portrait],
+      concept,
+      desktopWorkspaceOverride: true,
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.drag(
+      find.byKey(const Key('concept-detail-scroll')),
+      const Offset(0, -700),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final landscapeRatio = tester.widget<AspectRatio>(find.byKey(
+      const ValueKey<String>(
+        'concept-natural-aspect-ratio-natural-landscape',
+      ),
+    ));
+    final portraitRatio = tester.widget<AspectRatio>(find.byKey(
+      const ValueKey<String>(
+        'concept-natural-aspect-ratio-natural-portrait',
+      ),
+    ));
+    expect(landscapeRatio.aspectRatio, closeTo(2, .001));
+    expect(portraitRatio.aspectRatio, closeTo(.5, .001));
+
+    final images = tester.widgetList<Image>(find.descendant(
+      of: find.byKey(const Key(
+        'concept-reference-frame-natural-landscape-reference',
+      )),
+      matching: find.byType(Image),
+    ));
+    expect(images.single.fit, BoxFit.contain);
+  });
+
+  testWidgets('video references render their generated preview and play icon',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final directory = Directory.systemTemp.createTempSync('concept-video-');
+    addTearDown(() {
+      PhotoPathHelper().setPhotosDirectoryForTesting(null);
+      directory.deleteSync(recursive: true);
+    });
+    PhotoPathHelper().setPhotosDirectoryForTesting(directory);
+    final preview = File('${directory.path}/preview.png')
+      ..writeAsBytesSync(
+        image.encodePng(image.Image(width: 320, height: 180)),
+      );
+    final source = File('${directory.path}/source.mp4')..writeAsBytesSync([0]);
+    final video = Photo(
+      id: 'video-reference-photo',
+      path: source.path,
+      fileName: 'source.mp4',
+      folderIds: const [],
+      tagIds: const [],
+      dateAdded: DateTime(2026, 10, 1),
+      sortOrder: 0,
+      mediaType: 'video',
+      videoPreview: preview.uri.pathSegments.last,
+      videoWidth: 320,
+      videoHeight: 180,
+    );
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'video-reference',
+      conceptId: concept.id,
+      photoId: video.id,
+      order: 0,
+    ));
+
+    await tester.pumpWidget(_app(
+      repository,
+      [video],
+      concept,
+      desktopWorkspaceOverride: true,
+    ));
+    await tester.pumpAndSettle();
+
+    final previewImage = tester.widget<Image>(
+      find.byKey(const Key('concept-video-preview-video-reference-photo')),
+    );
+    final resizedPreview = previewImage.image as ResizeImage;
+    expect(
+      (resizedPreview.imageProvider as FileImage).file.path,
+      preview.path,
+    );
+    expect(
+      find.byKey(const Key('concept-video-preview-indicator')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const Key('concept-video-preview-placeholder')),
+      findsNothing,
+    );
+  });
+
+  testWidgets('imported photo appears in an open desktop Concept immediately',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    await repository.saveConcept(concept);
+    await tester.pumpWidget(_app(
+      repository,
+      const <Photo>[],
+      concept,
+      desktopWorkspaceOverride: true,
+    ));
+    await tester.pumpAndSettle();
+    final imported = _photo('live-import', path: '/dev/null');
+    final canvas = tester.widget<PhotoCollageWidget>(
+      find.byType(PhotoCollageWidget),
+    );
+
+    await canvas.onImportedPhotos!(<Photo>[imported]);
+    await tester.pumpAndSettle();
+
+    expect(
+      (await repository.getReferences(concept.id)).single.photoId,
+      imported.id,
+    );
+    final bloc = BlocProvider.of<PhotoBloc>(
+      tester.element(find.byType(ConceptDetailScreen)),
+    );
+    expect(
+      (bloc.state as PhotoLoaded).photos.map((photo) => photo.id),
+      contains(imported.id),
+    );
+    final importedTile = find.byWidgetPredicate(
+      (widget) =>
+          widget.key is ValueKey<String> &&
+          (widget.key! as ValueKey<String>)
+              .value
+              .startsWith('concept-natural-aspect-') &&
+          !(widget.key! as ValueKey<String>)
+              .value
+              .startsWith('concept-natural-aspect-ratio-'),
+    );
+    for (var attempt = 0;
+        attempt < 8 && importedTile.evaluate().isEmpty;
+        attempt++) {
+      await tester.drag(
+        find.byKey(const Key('concept-detail-scroll')),
+        const Offset(0, -180),
+      );
+      await tester.pumpAndSettle();
+    }
+    expect(
+      importedTile,
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('embedded Canvas reopens with its latest saved viewport',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    await repository.saveConcept(concept);
+    await tester.pumpWidget(_app(
+      repository,
+      const <Photo>[],
+      concept,
+      desktopWorkspaceOverride: true,
+    ));
+    await tester.pumpAndSettle();
+    // The embedded editor enables autosave only after its async viewport
+    // hydration completes; exercise the user gesture after that boundary.
+    await tester.pump(const Duration(milliseconds: 100));
+
+    final canvasRegion =
+        find.byKey(const Key('concept-desktop-canvas-drop-region'));
+    final center = tester.getCenter(canvasRegion);
+    final trackpad = TestPointer(91, PointerDeviceKind.trackpad);
+    await tester.sendEventToBinding(trackpad.panZoomStart(center));
+    await tester.sendEventToBinding(
+      trackpad.panZoomUpdate(
+        center,
+        pan: const Offset(73, -41),
+        scale: 1.08,
+      ),
+    );
+    await tester.sendEventToBinding(trackpad.panZoomEnd());
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pumpAndSettle();
+
+    final persisted = (await repository.getConcept(concept.id))!
+        .canvasCollages[ConceptTabKey.all]!;
+    expect(persisted.canvasOffsetX, isNotNull);
+    expect(persisted.canvasOffsetY, isNotNull);
+    expect(persisted.canvasScale, isNotNull);
+
+    await tester.tap(
+      find.byKey(const Key('concept-workspace-toggle-canvas')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(PhotoCollageWidget), findsNothing);
+    await tester.tap(
+      find.byKey(const Key('concept-workspace-toggle-canvas')),
+    );
+    await tester.pumpAndSettle();
+
+    final reopened = tester.widget<PhotoCollageWidget>(
+      find.byType(PhotoCollageWidget),
+    );
+    expect(
+      reopened.initialCollage!.canvasOffsetX,
+      closeTo(persisted.canvasOffsetX!, .001),
+    );
+    expect(
+      reopened.initialCollage!.canvasOffsetY,
+      closeTo(persisted.canvasOffsetY!, .001),
+    );
+    expect(
+      reopened.initialCollage!.canvasScale,
+      closeTo(persisted.canvasScale!, .001),
+    );
+  });
+
+  testWidgets('desktop Concept switch reloads the durable Canvas viewport',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1400, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final first = _conceptWith(id: 'viewport-first', title: 'Viewport First');
+    final second =
+        _conceptWith(id: 'viewport-second', title: 'Viewport Second');
+    await repository.saveConcept(first);
+    await repository.saveConcept(second);
+    await tester.pumpWidget(_app(
+      repository,
+      const <Photo>[],
+      first,
+      desktopWorkspaceOverride: true,
+    ));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    final canvasRegion =
+        find.byKey(const Key('concept-desktop-canvas-drop-region'));
+    final center = tester.getCenter(canvasRegion);
+    final trackpad = TestPointer(92, PointerDeviceKind.trackpad);
+    await tester.sendEventToBinding(trackpad.panZoomStart(center));
+    await tester.sendEventToBinding(
+      trackpad.panZoomUpdate(
+        center,
+        pan: const Offset(-84, 57),
+        scale: 1.12,
+      ),
+    );
+    await tester.sendEventToBinding(trackpad.panZoomEnd());
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pumpAndSettle();
+
+    final persisted = (await repository.getConcept(first.id))!
+        .canvasCollages[ConceptTabKey.all]!;
+
+    await tester.tap(
+      find.byKey(const Key('concept-quick-open-viewport-second')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const Key('concept-quick-open-viewport-first')),
+    );
+    await tester.pumpAndSettle();
+
+    final reopened = tester.widget<PhotoCollageWidget>(
+      find.byType(PhotoCollageWidget),
+    );
+    expect(
+      reopened.initialCollage!.canvasOffsetX,
+      closeTo(persisted.canvasOffsetX!, .001),
+    );
+    expect(
+      reopened.initialCollage!.canvasOffsetY,
+      closeTo(persisted.canvasOffsetY!, .001),
+    );
+    expect(
+      reopened.initialCollage!.canvasScale,
+      closeTo(persisted.canvasScale!, .001),
+    );
+  });
+
+  testWidgets('adding an existing reference from a named tab assigns that tab',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('existing-tab-photo', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.saveTab(ConceptTab(
+      id: 'portraits',
+      conceptId: concept.id,
+      name: 'Portraits',
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'existing-tab-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+    ));
+    await tester.pumpWidget(_app(
+      repository,
+      [photo],
+      concept,
+      desktopWorkspaceOverride: true,
+    ));
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const Key('concept-detail-scroll')),
+      const Offset(0, -700),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Portraits'));
+    await tester.pumpAndSettle();
+    final canvas = tester.widget<PhotoCollageWidget>(
+      find.byType(PhotoCollageWidget),
+    );
+
+    await canvas.onImportedPhotos!(<Photo>[photo]);
+    await tester.pumpAndSettle();
+
+    final reference = (await repository.getReferences(concept.id)).single;
+    expect(reference.id, 'existing-tab-reference');
+    expect(reference.tabId, 'portraits');
+    expect(
+      find.byKey(const Key('concept-reference-existing-tab-reference')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('desktop reorder relayouts immediately without another scroll',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photos = <Photo>[
+      _photo('reorder-a', path: '/dev/null'),
+      _photo('reorder-b', path: '/dev/null'),
+      _photo('reorder-c', path: '/dev/null'),
+    ];
+    await repository.saveConcept(concept);
+    for (var index = 0; index < photos.length; index++) {
+      await repository.addReference(ConceptReference(
+        id: 'reorder-${index + 1}-reference',
+        conceptId: concept.id,
+        photoId: photos[index].id,
+        order: index,
+      ));
+    }
+    await tester.pumpWidget(_app(
+      repository,
+      photos,
+      concept,
+      desktopWorkspaceOverride: true,
+    ));
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const Key('concept-detail-scroll')),
+      const Offset(0, -700),
+    );
+    await tester.pumpAndSettle();
+    final first = find.byKey(
+      const Key('open-concept-reference-reorder-1-reference'),
+    );
+    final second = find.byKey(
+      const Key('open-concept-reference-reorder-2-reference'),
+    );
+    expect(tester.getTopLeft(first).dx, lessThan(tester.getTopLeft(second).dx));
+
+    final secondRect = tester.getRect(second);
+    final target = tester.widget<DragTarget<ConceptReferenceDragPayload>>(
+      find.ancestor(
+        of: second,
+        matching: find.byType(DragTarget<ConceptReferenceDragPayload>),
+      ),
+    );
+    final details = DragTargetDetails<ConceptReferenceDragPayload>(
+      data: ConceptReferenceDragPayload(
+        <ConceptReference>[(await repository.getReferences(concept.id)).first],
+      ),
+      offset: Offset(secondRect.center.dx, secondRect.bottom - 2),
+    );
+    target.onMove?.call(details);
+    await tester.pump();
+    target.onAcceptWithDetails!.call(details);
+    await tester.pumpAndSettle();
+
+    expect(
+      (await repository.getReferencesForTab(concept.id, ConceptTabKey.all))
+          .map((reference) => reference.id),
+      <String>[
+        'reorder-2-reference',
+        'reorder-1-reference',
+        'reorder-3-reference',
+      ],
+    );
+    expect(
+      tester.getTopLeft(second).dx,
+      lessThan(tester.getTopLeft(first).dx),
+    );
+    expect(
+      (tester.getTopLeft(second).dy - tester.getTopLeft(first).dy).abs(),
+      lessThan(1),
+    );
+  });
+
   testWidgets('shows an empty reference state', (tester) async {
     final repository = InMemoryConceptRepository();
     final concept = _concept();
     await repository.saveConcept(concept);
-    await tester.pumpWidget(_app(repository, const [], concept));
+    await tester.pumpWidget(_app(
+      repository,
+      const [],
+      concept,
+      desktopWorkspaceOverride: false,
+    ));
     await tester.pumpAndSettle();
     await tester.drag(
         find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
@@ -222,13 +904,15 @@ void main() {
           current.copyWith(title: 'Changed after edit'),
         ),
       ),
+      desktopWorkspaceOverride: false,
     ));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('edit-concept')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('editor-return-save')));
     await tester.pumpAndSettle();
-    expect(find.text('Changed after edit'), findsWidgets);
+    expect(
+        (await repository.getConcept(concept.id))?.title, 'Changed after edit');
   });
 
   testWidgets('offers Replace and Remove for an unavailable reference',
@@ -460,7 +1144,7 @@ void main() {
         ConceptTabKey.named('portraits'));
   });
 
-  testWidgets('To-do hides completed entries then can show and reopen them',
+  testWidgets('Shot list hides completed entries then can show and reopen them',
       (tester) async {
     final repository = InMemoryConceptRepository();
     final concept = _concept();
@@ -499,7 +1183,7 @@ void main() {
     await tester.drag(
         find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('To-do'));
+    await tester.tap(find.text('Shot list'));
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('concept-reference-unfinished-reference')),
@@ -550,7 +1234,12 @@ void main() {
     final repository = InMemoryConceptRepository();
     final concept = _concept();
     await repository.saveConcept(concept);
-    await tester.pumpWidget(_app(repository, const [], concept));
+    await tester.pumpWidget(_app(
+      repository,
+      const [],
+      concept,
+      desktopWorkspaceOverride: false,
+    ));
     await tester.pumpAndSettle();
 
     final move = find.byKey(const Key('concept-move-mode'));
@@ -570,12 +1259,75 @@ void main() {
     expect(tester.widget<IconButton>(reframe).isSelected, isFalse);
   });
 
-  testWidgets('canvas adds an explicit instance without changing references',
+  testWidgets(
+      'desktop Gallery omits mobile intro and remains desktop when narrow',
       (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    await repository.saveConcept(concept);
+
+    await tester.pumpWidget(_app(
+      repository,
+      const [],
+      concept,
+      desktopWorkspaceOverride: true,
+    ));
+    await tester.pumpAndSettle();
+
+    final gallery = find.byKey(const Key('concept-workspace-gallery-pane'));
+    expect(gallery, findsOneWidget);
+    expect(find.byKey(const Key('concept-intro')), findsNothing);
+    expect(find.byKey(const Key('concept-open-canvas')), findsNothing);
+    expect(find.byKey(const Key('concept-info-title')), findsOneWidget);
+    expect(find.text('Gallery · 0'), findsOneWidget);
+    expect(find.byKey(const Key('concept-move-mode')), findsNothing);
+
+    await tester.binding.setSurfaceSize(const Size(500, 900));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('concept-workspace-toolbar')), findsOneWidget);
+    expect(find.byKey(const Key('concept-surface-pager')), findsNothing);
+    expect(tester.getSize(gallery).width, 500);
+  });
+
+  testWidgets('desktop Concepts column switches the active Concept',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1400, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final first = _conceptWith(id: 'first-concept', title: 'First Concept');
+    final second = _conceptWith(id: 'second-concept', title: 'Second Concept');
+    await repository.saveConcept(first);
+    await repository.saveConcept(second);
+
+    await tester.pumpWidget(_app(
+      repository,
+      const [],
+      first,
+      desktopWorkspaceOverride: true,
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('concept-quick-list')), findsOneWidget);
+    await tester.tap(
+      find.byKey(const Key('concept-quick-open-second-concept')),
+    );
+    await tester.pumpAndSettle();
+
+    final title = tester.widget<Text>(
+      find.byKey(const Key('concept-info-title')),
+    );
+    expect(title.data, 'Second Concept');
+  });
+
+  testWidgets('Canvas opens the shared Collage editor as the adjacent page',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
     final repository = InMemoryConceptRepository();
     final concept = _concept();
     final photo = _photo('canvas-photo', path: '/dev/null');
-    final unavailable = _photo('canvas-unavailable');
     await repository.saveConcept(concept);
     await repository.addReference(ConceptReference(
       id: 'canvas-reference',
@@ -583,14 +1335,34 @@ void main() {
       photoId: photo.id,
       order: 0,
     ));
-    await repository.addReference(ConceptReference(
-      id: 'canvas-unavailable-reference',
-      conceptId: concept.id,
-      photoId: unavailable.id,
-      order: 1,
+    await tester.pumpWidget(_app(
+      repository,
+      [photo],
+      concept,
+      desktopWorkspaceOverride: false,
     ));
-    await tester.pumpWidget(_app(repository, [photo, unavailable], concept));
     await tester.pumpAndSettle();
+
+    final pagerFinder = find.byKey(const Key('concept-surface-pager'));
+    final pager = tester.widget<PageView>(pagerFinder);
+    await tester.fling(pagerFinder, const Offset(-1000, 0), 1400);
+    await tester.pumpAndSettle();
+    expect(pager.controller!.page, closeTo(1, .01));
+
+    // Canvas owns ordinary horizontal gestures so photos can be moved without
+    // accidentally navigating away.
+    await tester.dragFrom(const Offset(600, 450), const Offset(300, 0));
+    await tester.pumpAndSettle();
+    expect(pager.controller!.page, closeTo(1, .01));
+
+    // Navigation back is limited to an explicit edge gesture (the header's
+    // back button uses the same callback).
+    await tester.drag(
+      find.byKey(const Key('concept-canvas-edge-back-gesture')),
+      const Offset(120, 0),
+    );
+    await tester.pumpAndSettle();
+    expect(pager.controller!.page, closeTo(0, .01));
 
     await tester.drag(
       find.byKey(const Key('concept-detail-scroll')),
@@ -600,68 +1372,23 @@ void main() {
 
     await tester.tap(find.byKey(const Key('concept-open-canvas')));
     await tester.pumpAndSettle();
-    expect(find.text('Canvas · All'), findsOneWidget);
+    expect(pager.controller!.page, closeTo(1, .01));
+    expect(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget.key is ValueKey<String> &&
+            (widget.key! as ValueKey<String>)
+                .value
+                .startsWith('concept-collage-concept-'),
+      ),
+      findsOneWidget,
+    );
+    // The retired custom Canvas model is no longer created.
     expect(await repository.getCanvasDocument(concept.id, ConceptTabKey.all),
         isNull);
-
-    await tester.tap(find.byKey(const Key('concept-canvas-add')));
-    await tester.pumpAndSettle();
-    expect(find.text(unavailable.fileName), findsNothing);
-    await tester.tap(find.text(photo.fileName));
-    await tester.pumpAndSettle();
-
-    final document =
-        await repository.getCanvasDocument(concept.id, ConceptTabKey.all);
-    expect(document, isNotNull);
-    final instances = await repository.getCanvasInstances(document!.id);
-    expect(instances.single.referenceId, 'canvas-reference');
-    final moveHandle = find.byKey(Key('canvas-move-${instances.single.id}'));
-    final drag = await tester.startGesture(tester.getCenter(moveHandle));
-    await drag.moveBy(const Offset(11, 0));
-    await tester.pump();
-    await drag.moveBy(const Offset(11, 0));
-    await tester.pump();
-    await drag.moveBy(const Offset(11, 0));
-    await tester.pump();
-    await drag.up();
-    await tester.pumpAndSettle();
-    // Incremental local drag state persists its final snapped canvas transform.
-    expect((await repository.getCanvasInstances(document.id)).single.x, 136);
-
-    // Pointer deltas are converted from the InteractiveViewer viewport to the
-    // canvas scene. At 2x, 20 screen pixels are 10 scene units, which rounds
-    // from 136 to 144 on the 8px canvas grid — not a 20-unit jump to 160.
-    final viewer =
-        tester.widget<InteractiveViewer>(find.byType(InteractiveViewer));
-    viewer.transformationController!.value = Matrix4.diagonal3Values(2, 2, 1);
-    await tester.pump();
-    final zoomedHandle = find.byKey(Key('canvas-move-${instances.single.id}'));
-    final zoomedDrag =
-        await tester.startGesture(tester.getCenter(zoomedHandle));
-    await zoomedDrag.moveBy(const Offset(20, 0));
-    await tester.pump();
-    await zoomedDrag.up();
-    await tester.pumpAndSettle();
-    expect((await repository.getCanvasInstances(document.id)).single.x, 144);
-
-    // Canvas controls update the local transform before their serialized
-    // writes. Two quick taps must therefore compose instead of both saving
-    // the same stale 1.0 scale.
-    final instanceFinder =
-        find.byKey(Key('canvas-instance-${instances.single.id}'));
-    final scaleUp = find.descendant(
-      of: instanceFinder,
-      matching: find.byIcon(Icons.add),
-    );
-    await tester.tap(scaleUp);
-    await tester.tap(scaleUp);
-    await tester.pumpAndSettle();
-    expect((await repository.getCanvasInstances(document.id)).single.scale,
-        closeTo(1.2, .0001));
-    // The source link survives canvas use and remains a regular reference.
     expect(
       (await repository.getReferences(concept.id)).map((item) => item.photoId),
-      containsAll([photo.id, unavailable.id]),
+      contains(photo.id),
     );
   });
 
@@ -684,7 +1411,12 @@ void main() {
       order: 0,
     ));
 
-    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpWidget(_app(
+      repository,
+      [photo],
+      concept,
+      desktopWorkspaceOverride: false,
+    ));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('concept-move-mode')));
     await tester.pumpAndSettle();
@@ -714,7 +1446,12 @@ void main() {
       photoId: photo.id,
       order: 0,
     ));
-    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpWidget(_app(
+      repository,
+      [photo],
+      concept,
+      desktopWorkspaceOverride: false,
+    ));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('concept-move-mode')));
     await tester.drag(
@@ -760,7 +1497,12 @@ void main() {
       photoId: photo.id,
       order: 0,
     ));
-    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpWidget(_app(
+      repository,
+      [photo],
+      concept,
+      desktopWorkspaceOverride: false,
+    ));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('concept-move-mode')));
     await tester.pumpAndSettle();
@@ -781,7 +1523,12 @@ void main() {
       photoId: photo.id,
       order: 0,
     ));
-    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpWidget(_app(
+      repository,
+      [photo],
+      concept,
+      desktopWorkspaceOverride: false,
+    ));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('concept-reframe-mode')));
     await tester.drag(
@@ -842,6 +1589,254 @@ void main() {
     expect(viewerOpened, isFalse);
   });
 
+  testWidgets('Concept selection exposes only Concept-safe actions',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('safe-actions', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'safe-actions-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+    ));
+
+    await tester.pumpWidget(_app(
+      repository,
+      [photo],
+      concept,
+      desktopWorkspaceOverride: false,
+    ));
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const Key('concept-detail-scroll')),
+      const Offset(0, -700),
+    );
+    await tester.pumpAndSettle();
+    await tester.longPress(find.byKey(
+      const Key('open-concept-reference-safe-actions-reference'),
+    ));
+    await tester.pump();
+
+    expect(find.byTooltip('View selected photos'), findsOneWidget);
+    expect(find.byTooltip('Add / remove tags'), findsOneWidget);
+    expect(find.byTooltip('Add to folder'), findsOneWidget);
+    expect(find.byTooltip('Add selected to Shot list'), findsOneWidget);
+    expect(find.byTooltip('Share selected photos'), findsOneWidget);
+    expect(find.byTooltip('Remove selected from Concept'), findsOneWidget);
+    expect(find.byTooltip('Create video slideshow'), findsNothing);
+    expect(find.byTooltip('Create free collage'), findsNothing);
+    expect(find.byTooltip('Delete chosen media'), findsNothing);
+  });
+
+  testWidgets('Remove from Concept keeps the source Photo', (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final photo = _photo('remove-reference-only', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'remove-reference-only-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+    ));
+    await repository.addTodo(ConceptTodo(
+      id: 'remove-reference-only-todo',
+      conceptId: concept.id,
+      referenceId: 'remove-reference-only-reference',
+      order: 0,
+    ));
+
+    await tester.pumpWidget(_app(
+      repository,
+      [photo],
+      concept,
+      desktopWorkspaceOverride: false,
+    ));
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const Key('concept-detail-scroll')),
+      const Offset(0, -700),
+    );
+    await tester.pumpAndSettle();
+    await tester.longPress(find.byKey(
+      const Key('open-concept-reference-remove-reference-only-reference'),
+    ));
+    await tester.pump();
+    await tester.tap(find.byTooltip('Remove selected from Concept'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Remove from Concept?'), findsOneWidget);
+    expect(
+      find.textContaining('original remains in All Photos'),
+      findsOneWidget,
+    );
+    await tester.tap(find.widgetWithText(TextButton, 'Remove from Concept'));
+    await tester.pumpAndSettle();
+
+    expect(await repository.getReferences(concept.id), isEmpty);
+    expect(await repository.getTodos(concept.id), isEmpty);
+    final bloc = BlocProvider.of<PhotoBloc>(
+      tester.element(find.byType(ConceptDetailScreen)),
+    );
+    expect((bloc.state as PhotoLoaded).photos.single.id, photo.id);
+  });
+
+  testWidgets('Shot list selection removes only the Shot list membership',
+      (tester) async {
+    final repository = InMemoryConceptRepository();
+    final concept = _concept().copyWith(lastActiveTabKey: ConceptTabKey.todo);
+    final photo = _photo('remove-from-shot-list', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'remove-from-shot-list-reference',
+      conceptId: concept.id,
+      photoId: photo.id,
+      order: 0,
+    ));
+    await repository.addTodo(ConceptTodo(
+      id: 'remove-from-shot-list-todo',
+      conceptId: concept.id,
+      referenceId: 'remove-from-shot-list-reference',
+      order: 0,
+    ));
+
+    await tester.pumpWidget(_app(
+      repository,
+      [photo],
+      concept,
+      desktopWorkspaceOverride: false,
+    ));
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const Key('concept-detail-scroll')),
+      const Offset(0, -700),
+    );
+    await tester.pumpAndSettle();
+    await tester.longPress(find.byKey(
+      const Key('open-concept-reference-remove-from-shot-list-reference'),
+    ));
+    await tester.pump();
+
+    final removeFromShotList = find.byTooltip('Remove selected from Shot list');
+    expect(removeFromShotList, findsOneWidget);
+    await tester.tap(removeFromShotList);
+    await tester.pumpAndSettle();
+
+    expect(await repository.getTodos(concept.id), isEmpty);
+    expect(
+      (await repository.getReferences(concept.id)).single.photoId,
+      photo.id,
+    );
+  });
+
+  testWidgets('desktop context menu mirrors safe actions and uses selection',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 850));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final first = _photo('context-first', path: '/dev/null');
+    final second = _photo('context-second', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'context-first-reference',
+      conceptId: concept.id,
+      photoId: first.id,
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'context-second-reference',
+      conceptId: concept.id,
+      photoId: second.id,
+      order: 1,
+    ));
+
+    await tester.pumpWidget(_app(
+      repository,
+      [first, second],
+      concept,
+      desktopWorkspaceOverride: true,
+    ));
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const Key('concept-detail-scroll')),
+      const Offset(0, -700),
+    );
+    await tester.pumpAndSettle();
+    final firstCard = find.byKey(
+      const Key('open-concept-reference-context-first-reference'),
+    );
+    final secondCard = find.byKey(
+      const Key('open-concept-reference-context-second-reference'),
+    );
+    await tester.longPress(firstCard);
+    await tester.pump();
+    await tester.tap(secondCard);
+    await tester.pump();
+    await tester.tap(firstCard, buttons: kSecondaryMouseButton);
+    await tester.pumpAndSettle();
+
+    expect(find.text('View fullscreen'), findsOneWidget);
+    expect(find.text('Add / remove tags'), findsOneWidget);
+    expect(find.text('Add to folder'), findsOneWidget);
+    expect(find.text('Add to tab'), findsOneWidget);
+    expect(find.text('Move to tab'), findsOneWidget);
+    expect(find.text('Share'), findsOneWidget);
+    expect(find.text('Remove from Concept'), findsOneWidget);
+    expect(find.text('Create video slideshow'), findsNothing);
+    expect(find.text('Create free collage'), findsNothing);
+    expect(find.text('Delete'), findsNothing);
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(
+      location: tester.getCenter(find.text('Add to tab')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Add to tab'), findsOneWidget,
+        reason: 'the parent menu stays open beside its submenu');
+    expect(find.byKey(const Key('desktop-context-submenu')), findsOneWidget);
+    expect(find.text('All'), findsWidgets);
+    expect(find.text('Shot list'), findsWidgets);
+    await tester.tap(find.text('Shot list').last);
+    await tester.pumpAndSettle();
+    expect((await repository.getTodos(concept.id)).length, 2);
+    await mouse.removePointer();
+  });
+
+  testWidgets('desktop gallery whitespace menu only opens Add photos',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 850));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    var addPhotosCalls = 0;
+    await repository.saveConcept(concept);
+
+    await tester.pumpWidget(_app(
+      repository,
+      const <Photo>[],
+      concept,
+      desktopWorkspaceOverride: true,
+      addPhotosLauncher: () => addPhotosCalls++,
+    ));
+    await tester.pumpAndSettle();
+    final empty = find.byKey(const Key('concept-empty-references'));
+    expect(empty, findsOneWidget);
+    await tester.tap(empty, buttons: kSecondaryMouseButton);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Add photos'), findsOneWidget);
+    expect(find.text('Add to tab'), findsNothing);
+    expect(find.text('Move to tab'), findsNothing);
+    expect(find.text('View fullscreen'), findsNothing);
+
+    await tester.tap(find.text('Add photos'));
+    await tester.pumpAndSettle();
+    expect(addPhotosCalls, 1);
+  });
+
   testWidgets('active multiselect long press drags the selected set to a tab',
       (tester) async {
     final repository = InMemoryConceptRepository();
@@ -868,7 +1863,12 @@ void main() {
       order: 1,
     ));
 
-    await tester.pumpWidget(_app(repository, [first, second], concept));
+    await tester.pumpWidget(_app(
+      repository,
+      [first, second],
+      concept,
+      desktopWorkspaceOverride: false,
+    ));
     await tester.pumpAndSettle();
     await tester.drag(
       find.byKey(const Key('concept-detail-scroll')),
@@ -908,6 +1908,96 @@ void main() {
     expect(find.text('2 references moved to tab'), findsOneWidget);
   });
 
+  testWidgets(
+      'dragging selected references to the right edge continues onto Canvas',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = InMemoryConceptRepository();
+    final concept = _concept();
+    final first = _photo('canvas-drag-first', path: '/dev/null');
+    final second = _photo('canvas-drag-second', path: '/dev/null');
+    await repository.saveConcept(concept);
+    await repository.addReference(ConceptReference(
+      id: 'canvas-drag-first-reference',
+      conceptId: concept.id,
+      photoId: first.id,
+      order: 0,
+    ));
+    await repository.addReference(ConceptReference(
+      id: 'canvas-drag-second-reference',
+      conceptId: concept.id,
+      photoId: second.id,
+      order: 1,
+    ));
+
+    await tester.pumpWidget(_app(
+      repository,
+      [first, second],
+      concept,
+      desktopWorkspaceOverride: false,
+    ));
+    await tester.pumpAndSettle();
+    await tester.drag(
+      find.byKey(const Key('concept-detail-scroll')),
+      const Offset(0, -700),
+    );
+    await tester.pumpAndSettle();
+
+    final firstCard = find.byKey(
+      const Key('open-concept-reference-canvas-drag-first-reference'),
+    );
+    final secondCard = find.byKey(
+      const Key('open-concept-reference-canvas-drag-second-reference'),
+    );
+    await tester.longPress(firstCard);
+    await tester.pump();
+    await tester.tap(secondCard);
+    await tester.pump();
+
+    final drag = await tester.startGesture(tester.getCenter(firstCard));
+    await tester.pump(kLongPressTimeout + const Duration(milliseconds: 50));
+    final viewSize = tester.view.physicalSize / tester.view.devicePixelRatio;
+    await drag.moveTo(Offset(viewSize.width - 3, viewSize.height / 2));
+    await tester.pump();
+    await drag.moveTo(Offset(viewSize.width - 4, viewSize.height / 2 + 1));
+    await tester.pump();
+    expect(
+        find.byKey(const Key('concept-canvas-edge-handoff')), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    final surfacePager = tester.widget<PageView>(
+      find.byKey(const Key('concept-surface-pager')),
+    );
+    expect(surfacePager.controller!.page, closeTo(1, .01));
+    final canvasPage = find.byWidgetPredicate(
+      (widget) =>
+          widget.key is ValueKey<String> &&
+          (widget.key! as ValueKey<String>)
+              .value
+              .startsWith('concept-collage-page-concept-'),
+      skipOffstage: false,
+    );
+    expect(canvasPage, findsOneWidget);
+
+    final canvasTarget = tester.getRect(canvasPage);
+    await drag.moveTo(canvasTarget.center);
+    await tester.pump();
+    await drag.up();
+    await tester.pumpAndSettle();
+
+    expect(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget.key is ValueKey<String> &&
+            (widget.key! as ValueKey<String>)
+                .value
+                .startsWith('collage-photo-canvas-drag-'),
+      ),
+      findsNWidgets(2),
+    );
+  });
+
   testWidgets('renders a saved frame again after reopening Concept detail',
       (tester) async {
     final repository = InMemoryConceptRepository();
@@ -930,7 +2020,12 @@ void main() {
       order: 0,
       frame: frame,
     ));
-    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpWidget(_app(
+      repository,
+      [photo],
+      concept,
+      desktopWorkspaceOverride: false,
+    ));
     await tester.pumpAndSettle();
     await tester.drag(
         find.byKey(const Key('concept-detail-scroll')), const Offset(0, -700));
@@ -1001,7 +2096,7 @@ void main() {
     expect(saved.offsetY, -.3);
   });
 
-  testWidgets('To-do has no per-card transfer shortcut in move mode',
+  testWidgets('Shot list has no per-card transfer shortcut in move mode',
       (tester) async {
     final repository = InMemoryConceptRepository();
     final concept = _concept();
@@ -1020,7 +2115,12 @@ void main() {
       tabId: 'poses',
       order: 0,
     ));
-    await tester.pumpWidget(_app(repository, [photo], concept));
+    await tester.pumpWidget(_app(
+      repository,
+      [photo],
+      concept,
+      desktopWorkspaceOverride: false,
+    ));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('concept-move-mode')));
     await tester.pumpAndSettle();
@@ -1073,6 +2173,8 @@ Widget _app(
     CameraReferenceContext context,
   )? cameraViewerBuilder,
   Widget Function(Photo photo, Widget unavailable)? referenceImageBuilder,
+  bool? desktopWorkspaceOverride,
+  VoidCallback? addPhotosLauncher,
   List<NavigatorObserver> navigatorObservers = const [],
 }) =>
     MultiRepositoryProvider(
@@ -1099,6 +2201,8 @@ Widget _app(
             viewerBuilder: viewerBuilder,
             cameraViewerBuilder: cameraViewerBuilder,
             referenceImageBuilder: referenceImageBuilder,
+            desktopWorkspaceOverride: desktopWorkspaceOverride,
+            addPhotosLauncher: addPhotosLauncher,
           ),
         ),
       ),

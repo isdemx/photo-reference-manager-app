@@ -5,9 +5,12 @@ import 'dart:ui' as ui;
 
 import 'package:extended_image/extended_image.dart';
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_new/ffmpeg_session.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
+import 'package:ffmpeg_kit_flutter_new/session_state.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:iconsax/iconsax.dart';
@@ -17,6 +20,8 @@ import 'package:photographers_reference_app/src/presentation/widgets/settings_di
 import 'package:photographers_reference_app/src/presentation/theme/app_theme.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/photo_adjustments_panel.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/edit_sidebar_components.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/collage/mini_slider_widget.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/video_filmstrip_timeline.dart';
 import 'package:image/image.dart' as img;
 import 'package:image_editor/image_editor.dart';
 import 'package:path/path.dart' as p;
@@ -34,10 +39,19 @@ import 'package:photographers_reference_app/src/utils/handle_video_upload.dart';
 import 'package:photographers_reference_app/src/utils/media_file_name_helper.dart';
 import 'package:photographers_reference_app/src/utils/platform_utils.dart';
 import 'package:photographers_reference_app/src/utils/photo_path_helper.dart';
+import 'package:photographers_reference_app/src/utils/video_adjustments.dart';
 import 'package:uuid/uuid.dart';
 import 'package:video_player/video_player.dart';
 
 enum EditorNavigationDirection { previous, next }
+
+enum IosPhotoEditorTool { colors, crop, metadata }
+
+bool useIosPhotoEditorLayout({
+  required bool isIos,
+  required bool isVideo,
+}) =>
+    isIos && !isVideo;
 
 EditorNavigationDirection? editorNavigationDirectionForKey(
   LogicalKeyboardKey key,
@@ -49,6 +63,81 @@ EditorNavigationDirection? editorNavigationDirectionForKey(
     return EditorNavigationDirection.next;
   }
   return null;
+}
+
+@immutable
+class VideoExportTiming {
+  const VideoExportTiming({
+    required this.startMs,
+    required this.durationMs,
+    required this.hasTrim,
+  });
+
+  final int startMs;
+  final int durationMs;
+  final bool hasTrim;
+}
+
+VideoExportTiming resolveVideoExportTiming({
+  required Duration sourceDuration,
+  required double trimStartFraction,
+  required double trimEndFraction,
+}) {
+  final sourceMs = math.max(0, sourceDuration.inMilliseconds);
+  final startMs = (sourceMs * trimStartFraction.clamp(0.0, 1.0)).round();
+  final endMs = (sourceMs * trimEndFraction.clamp(0.0, 1.0)).round();
+  final spanMs = math.max(0, endMs - startMs);
+  final hasTrim = spanMs >= 200 && (startMs > 0 || endMs < sourceMs);
+  return VideoExportTiming(
+    startMs: hasTrim ? startMs : 0,
+    durationMs: hasTrim ? spanMs : sourceMs,
+    hasTrim: hasTrim,
+  );
+}
+
+double videoExportProgressFraction({
+  required int processedMs,
+  required int outputDurationMs,
+}) {
+  if (outputDurationMs <= 0) return 0;
+  return (processedMs / outputDurationMs).clamp(0.0, 1.0).toDouble();
+}
+
+List<String> videoExportInputArguments({
+  required String inputPath,
+  required VideoExportTiming timing,
+}) {
+  return [
+    if (timing.hasTrim) ...[
+      '-ss',
+      (timing.startMs / 1000).toStringAsFixed(3),
+    ],
+    '-i',
+    inputPath,
+    if (timing.hasTrim) ...[
+      '-t',
+      (timing.durationMs / 1000).toStringAsFixed(3),
+    ],
+  ];
+}
+
+Future<FFmpegSession> waitForVideoExportSession({
+  required FFmpegSession session,
+  required Future<FFmpegSession> callbackCompletion,
+  Duration pollInterval = const Duration(milliseconds: 250),
+}) async {
+  while (true) {
+    final state = await session.getState();
+    if (state == SessionState.completed || state == SessionState.failed) {
+      return session;
+    }
+    if (await session.getReturnCode() != null) return session;
+    final callbackWon = await Future.any<bool>([
+      callbackCompletion.then((_) => true),
+      Future<bool>.delayed(pollInterval, () => false),
+    ]);
+    if (callbackWon) return callbackCompletion;
+  }
 }
 
 class PhotoEditorOverlay extends StatefulWidget {
@@ -203,6 +292,7 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
   _VideoExportSize _videoExportSize = _VideoExportSize.original;
   _VideoExportFps _videoExportFps = _VideoExportFps.original;
   _VideoExportAudio _videoExportAudio = _VideoExportAudio.keep;
+  VideoAdjustments _videoAdjustments = VideoAdjustments.neutral;
   double? _exportProgress;
   DateTime _lastVideoTick = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -227,10 +317,60 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
   Timer? _histogramDebounce;
   int _histogramRequest = 0;
   ui.FragmentShader? _editPreviewShader;
+  IosPhotoEditorTool? _iosTool;
+  bool _iosChromeHidden = false;
+  bool _showColorsHistogram = false;
+  bool _adjustmentFrameScheduled = false;
+  bool _didInitializeIosCropLayout = false;
 
   static const double _sidebarWidth = 336.0;
   static const double _wideLayoutBreakpoint = 760.0;
   static const double _bottomBarHeight = 72.0;
+
+  void _toggleIosTool(IosPhotoEditorTool tool) {
+    final enteringCrop =
+        tool == IosPhotoEditorTool.crop && _iosTool != IosPhotoEditorTool.crop;
+    setState(() {
+      _iosTool = _iosTool == tool ? null : tool;
+      if (_iosTool != IosPhotoEditorTool.colors) {
+        _showColorsHistogram = false;
+      }
+    });
+    if (enteringCrop && !_didInitializeIosCropLayout) {
+      _didInitializeIosCropLayout = true;
+      _recalculateIosCropAfterLayout();
+    }
+  }
+
+  void _recalculateIosCropAfterLayout() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final state = _editorKey.currentState;
+      if (state == null) return;
+      final originalPadding = state.config.cropRectPadding;
+      state.updateConfig(
+        state.config.copyWith(
+          cropRectPadding: EdgeInsets.fromLTRB(
+            originalPadding.left,
+            originalPadding.top,
+            originalPadding.right,
+            originalPadding.bottom + .5,
+          ),
+        ),
+      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _editorKey.currentState == null) return;
+        final current = _editorKey.currentState!;
+        current.updateConfig(
+          current.config.copyWith(cropRectPadding: originalPadding),
+        );
+      });
+    });
+  }
+
+  void _toggleIosChrome() {
+    setState(() => _iosChromeHidden = !_iosChromeHidden);
+  }
 
   EditAdjustments get _currentAdjustments => EditAdjustments.fromUi(
         exposure: _exposure,
@@ -410,9 +550,9 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
   }
 
   void _scheduleHistogram() {
-    if (_isVideo) return;
+    if (_isVideo || (isAppleMobilePlatform && !_showColorsHistogram)) return;
     _histogramDebounce?.cancel();
-    _histogramDebounce = Timer(const Duration(milliseconds: 120), () {
+    _histogramDebounce = Timer(const Duration(milliseconds: 320), () {
       _refreshHistogram();
     });
   }
@@ -437,7 +577,14 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
   }
 
   void _setEditAdjustment(VoidCallback update) {
-    setState(update);
+    update();
+    if (!_adjustmentFrameScheduled) {
+      _adjustmentFrameScheduled = true;
+      SchedulerBinding.instance.scheduleFrameCallback((_) {
+        _adjustmentFrameScheduled = false;
+        if (mounted) setState(() {});
+      });
+    }
     _scheduleHistogram();
   }
 
@@ -708,8 +855,7 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
         _compressedPreviewBytes = null;
       });
     } finally {
-      if (!mounted) return;
-      setState(() => _compressing = false);
+      if (mounted) setState(() => _compressing = false);
     }
   }
 
@@ -731,7 +877,9 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
     _videoController = controller;
     _videoInit = controller.initialize().then((_) async {
       if (!mounted) return;
-      await controller.setLooping(true);
+      // Desktop trim has an explicit end boundary and must stop there. Keep
+      // the pre-existing looping behavior for the untouched mobile layout.
+      await controller.setLooping(!isDesktopPlatform);
       await controller.setVolume(_videoVolume);
       await controller.play();
       _videoPositionFrac = 0.0;
@@ -771,6 +919,16 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
     if (c.value.isPlaying) {
       await c.pause();
     } else {
+      final duration = c.value.duration;
+      final start = Duration(
+        milliseconds: (duration.inMilliseconds * _trimStartFrac).round(),
+      );
+      final end = Duration(
+        milliseconds: (duration.inMilliseconds * _trimEndFrac).round(),
+      );
+      if (c.value.position < start || c.value.position >= end) {
+        await c.seekTo(start);
+      }
       await c.play();
     }
     if (mounted) setState(() {});
@@ -892,150 +1050,174 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
       _savingText = 'Exporting video…';
       _exportProgress = 0.0;
     });
-
-    final inputPath = _resolveVideoPath(widget.photo);
-    final appDir = await getApplicationDocumentsDirectory();
-    final photosDir = Directory(p.join(appDir.path, 'photos'));
-    if (!await photosDir.exists()) {
-      await photosDir.create(recursive: true);
-    }
-
-    final id = const Uuid().v4();
-    final sourceName = widget.photo.fileName.isNotEmpty
-        ? widget.photo.fileName
-        : p.basename(inputPath);
-    final newFileName = mediaFileNameWithSuffix(
-      '${p.basenameWithoutExtension(sourceName)}.mp4',
-      'export_${id.replaceAll('-', '').substring(0, 12)}',
-    );
-    final outPath = p.join(photosDir.path, newFileName);
-
-    final duration = c.value.duration;
-    final startMs = (duration.inMilliseconds * _trimStartFrac).round();
-    final endMs = (duration.inMilliseconds * _trimEndFrac).round();
-
-    final args = <String>[];
-    if (endMs > startMs + 200 && (_trimStartFrac > 0.0 || _trimEndFrac < 1.0)) {
-      args.addAll(['-ss', (startMs / 1000).toStringAsFixed(3)]);
-      args.addAll(['-to', (endMs / 1000).toStringAsFixed(3)]);
-    }
-    args.addAll(['-i', inputPath]);
-
-    final filters = <String>[];
-    if (_videoExportSize != _VideoExportSize.original) {
-      final maxW = switch (_videoExportSize) {
-        _VideoExportSize.p1080 => 1920,
-        _VideoExportSize.p720 => 1280,
-        _VideoExportSize.p480 => 854,
-        _ => 0,
-      };
-      if (maxW > 0) {
-        filters.add(
-          'scale=$maxW:-2:force_original_aspect_ratio=decrease:force_divisible_by=2',
-        );
+    String? incompleteOutputPath;
+    var succeeded = false;
+    try {
+      await c.pause();
+      final inputPath = _resolveVideoPath(widget.photo);
+      final appDir = await getApplicationDocumentsDirectory();
+      final photosDir = Directory(p.join(appDir.path, 'photos'));
+      if (!await photosDir.exists()) {
+        await photosDir.create(recursive: true);
       }
-    }
-    if (_videoExportFps != _VideoExportFps.original) {
-      final fps = _videoExportFps == _VideoExportFps.fps30 ? 30 : 24;
-      filters.add('fps=$fps');
-    }
-    if (filters.isNotEmpty) {
-      args.addAll(['-vf', filters.join(',')]);
-    }
 
-    final crf = switch (_videoExportQuality) {
-      _VideoExportQuality.balanced => 23,
-      _VideoExportQuality.small => 27,
-      _VideoExportQuality.tiny => 31,
-    };
+      final id = const Uuid().v4();
+      final sourceName = widget.photo.fileName.isNotEmpty
+          ? widget.photo.fileName
+          : p.basename(inputPath);
+      final newFileName = mediaFileNameWithSuffix(
+        '${p.basenameWithoutExtension(sourceName)}.mp4',
+        'export_${id.replaceAll('-', '').substring(0, 12)}',
+      );
+      final outPath = p.join(photosDir.path, newFileName);
+      incompleteOutputPath = outPath;
+      final timing = resolveVideoExportTiming(
+        sourceDuration: c.value.duration,
+        trimStartFraction: _trimStartFrac,
+        trimEndFraction: _trimEndFrac,
+      );
+      final args = videoExportInputArguments(
+        inputPath: inputPath,
+        timing: timing,
+      );
 
-    args.addAll(['-c:v', 'libx264', '-preset', 'medium', '-crf', '$crf']);
-
-    if (_videoExportAudio == _VideoExportAudio.mute) {
-      args.add('-an');
-    } else {
-      args.addAll(['-c:a', 'aac', '-b:a', '128k']);
-    }
-
-    args.addAll(['-movflags', '+faststart', outPath]);
-
-    final cmd = args.map((a) => a.contains(' ') ? '"$a"' : a).join(' ');
-    final durationMs = c.value.duration.inMilliseconds;
-    final completer = Completer<ReturnCode?>();
-    await FFmpegKit.executeAsync(
-      cmd,
-      (session) async {
-        final rc = await session.getReturnCode();
-        if (!completer.isCompleted) {
-          completer.complete(rc);
+      String? scaleFilter;
+      if (_videoExportSize != _VideoExportSize.original) {
+        final maxW = switch (_videoExportSize) {
+          _VideoExportSize.p1080 => 1920,
+          _VideoExportSize.p720 => 1280,
+          _VideoExportSize.p480 => 854,
+          _ => 0,
+        };
+        if (maxW > 0) {
+          scaleFilter =
+              'scale=$maxW:-2:force_original_aspect_ratio=decrease:force_divisible_by=2';
         }
-      },
-      null,
-      (stats) {
-        if (!mounted) return;
-        final timeMs = stats.getTime();
-        if (durationMs <= 0) return;
-        final p = (timeMs / durationMs).clamp(0.0, 1.0);
-        setState(() => _exportProgress = p);
-      },
-    );
-    final rc = await completer.future;
-    if (!ReturnCode.isSuccess(rc)) {
-      if (mounted) {
-        setState(() => _saving = false);
-        messenger?.showSnackBar(
-          const SnackBar(content: Text('Export failed')),
-        );
       }
-      return;
-    }
-
-    final outFile = File(outPath);
-    if (!await outFile.exists() || await outFile.length() == 0) {
-      if (mounted) {
-        setState(() => _saving = false);
-        messenger?.showSnackBar(
-          const SnackBar(content: Text('Export failed')),
-        );
+      String? fpsFilter;
+      if (_videoExportFps != _VideoExportFps.original) {
+        final fps = _videoExportFps == _VideoExportFps.fps30 ? 30 : 24;
+        fpsFilter = 'fps=$fps';
       }
-      return;
-    }
+      args.addAll(
+        buildVideoFilterArguments(
+          adjustments: _videoAdjustments,
+          scaleFilter: scaleFilter,
+          fpsFilter: fpsFilter,
+        ),
+      );
 
-    final now = DateTime.now();
-    final newPhoto = widget.photo.copyWith(
-      id: id,
-      fileName: newFileName,
-      path: outPath,
-      mediaType: 'video',
-      dateAdded: now,
-      isStoredInApp: true,
-      comment: _commentController.text.trim(),
-      videoPreview: null,
-      videoDuration: null,
-      videoWidth: null,
-      videoHeight: null,
-    );
+      final crf = switch (_videoExportQuality) {
+        _VideoExportQuality.balanced => 23,
+        _VideoExportQuality.small => 27,
+        _VideoExportQuality.tiny => 31,
+      };
+      args.addAll(['-c:v', 'libx264', '-preset', 'medium', '-crf', '$crf']);
+      if (_videoExportAudio == _VideoExportAudio.mute) {
+        args.add('-an');
+      } else {
+        args.addAll(['-c:a', 'aac', '-b:a', '128k']);
+      }
+      args.addAll(['-movflags', '+faststart', '-y', outPath]);
 
-    final thumb = await generateVideoThumbnail(newPhoto);
-    if (thumb != null) {
-      newPhoto.videoPreview = thumb['videoPreview'] as String?;
-      newPhoto.videoDuration = thumb['videoDuration'] as String?;
-      newPhoto.videoWidth = (thumb['videoWidth'] as num?)?.toDouble();
-      newPhoto.videoHeight = (thumb['videoHeight'] as num?)?.toDouble();
-    }
+      debugPrint('[VideoExport][FFmpeg] ${ffmpegCommandFromArguments(args)}');
+      final completed = Completer<FFmpegSession>();
+      final session = await FFmpegKit.executeWithArgumentsAsync(
+        args,
+        (session) {
+          if (!completed.isCompleted) completed.complete(session);
+        },
+        null,
+        (statistics) {
+          if (!mounted) return;
+          final progress = videoExportProgressFraction(
+            processedMs: statistics.getTime(),
+            outputDurationMs: timing.durationMs,
+          );
+          setState(() => _exportProgress = progress);
+        },
+      );
+      final completedSession = await waitForVideoExportSession(
+        session: session,
+        callbackCompletion: completed.future,
+      );
+      final rc = await completedSession.getReturnCode();
+      if (!ReturnCode.isSuccess(rc)) {
+        final logs = await completedSession.getAllLogsAsString(1000);
+        throw StateError('FFmpeg failed (rc=$rc): ${logs ?? ''}');
+      }
 
-    if (mounted) {
+      final outFile = File(outPath);
+      if (!await outFile.exists() || await outFile.length() == 0) {
+        throw StateError('FFmpeg produced an empty output file');
+      }
+      // From here the rendered media is valid and must survive optional
+      // thumbnail/metadata failures or timeouts.
+      incompleteOutputPath = null;
+
+      if (mounted) {
+        setState(() {
+          _savingText = 'Finishing video…';
+          _exportProgress = null;
+        });
+      }
+      final now = DateTime.now();
+      final newPhoto = widget.photo.copyWith(
+        id: id,
+        fileName: newFileName,
+        path: outPath,
+        mediaType: 'video',
+        dateAdded: now,
+        isStoredInApp: true,
+        comment: _commentController.text.trim(),
+        videoPreview: null,
+        videoDuration: null,
+        videoWidth: null,
+        videoHeight: null,
+      );
+
+      final thumb = await generateVideoThumbnail(newPhoto).timeout(
+        const Duration(seconds: 30),
+        onTimeout: () {
+          debugPrint('[VideoExport] Thumbnail metadata timed out');
+          return null;
+        },
+      );
+      if (thumb != null) {
+        newPhoto.videoPreview = thumb['videoPreview'] as String?;
+        newPhoto.videoDuration = thumb['videoDuration'] as String?;
+        newPhoto.videoWidth = (thumb['videoWidth'] as num?)?.toDouble();
+        newPhoto.videoHeight = (thumb['videoHeight'] as num?)?.toDouble();
+      }
+
+      if (!mounted) return;
       widget.onAddNewPhoto?.call(newPhoto);
       photoBloc.add(AddPhoto(newPhoto));
+      succeeded = true;
+    } catch (error, stackTrace) {
+      debugPrint('[VideoExport] Failed: $error\n$stackTrace');
+      if (mounted) {
+        messenger?.showSnackBar(
+          const SnackBar(content: Text('Export failed')),
+        );
+      }
+    } finally {
+      if (incompleteOutputPath != null) {
+        final incompleteFile = File(incompleteOutputPath);
+        try {
+          if (await incompleteFile.exists()) await incompleteFile.delete();
+        } catch (error) {
+          debugPrint('[VideoExport] Failed to remove partial output: $error');
+        }
+      }
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _exportProgress = null;
+        });
+      }
     }
-
-    if (mounted) {
-      setState(() {
-        _saving = false;
-        _exportProgress = null;
-      });
-      navigator?.pop();
-    }
+    if (succeeded && mounted) navigator?.pop();
   }
 
   Future<void> _save(bool overwrite) async {
@@ -1057,11 +1239,18 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
         return;
       }
 
-      final Rect? cropRect = editorState.getCropRect();
+      final ui.Image? uiImage = editorState.image;
+      final Rect? cropRect = editorState.getCropRect() ??
+          (uiImage == null
+              ? null
+              : Rect.fromLTWH(
+                  0,
+                  0,
+                  uiImage.width.toDouble(),
+                  uiImage.height.toDouble(),
+                ));
       if (cropRect == null) {
-        if (!mounted) return;
-        setState(() => _saving = false);
-        return;
+        throw StateError('The image is still loading. Please try again.');
       }
 
       final String path = widget.photo.isStoredInApp
@@ -1079,7 +1268,6 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
       final Uint8List originBytes = await File(path).readAsBytes();
       debugPrint('[EditSave] originBytes=${originBytes.length}');
 
-      final ui.Image? uiImage = editorState.image;
       final editAction = editorState.editAction;
       final bool needCrop = editAction?.needCrop ?? false;
       if (uiImage != null) {
@@ -1263,6 +1451,16 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
     required ColorScheme colorScheme,
   }) {
     if (_isVideo) {
+      if (!bottomLayout) {
+        return _buildDesktopVideoEditorPanels(
+          panelAltColor: panelAltColor,
+          textColor: textColor,
+          subtleTextColor: subtleTextColor,
+        );
+      }
+
+      // Keep the existing compact/mobile video editor isolated from the
+      // desktop-only filmstrip and inspector composition.
       return Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -1313,7 +1511,7 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
             _buildVideoInfoRow()
           else
             _buildMediaInfoPanel(includeComment: false),
-          _buildVideoExportSettingsPanel(),
+          _buildLegacyVideoExportSettingsPanel(),
           if (!bottomLayout)
             _buildCommentAndDesktopActions(
               panelAltColor: panelAltColor,
@@ -1388,6 +1586,292 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
     );
   }
 
+  Widget _buildDesktopVideoEditorPanels({
+    required Color panelAltColor,
+    required Color textColor,
+    required Color subtleTextColor,
+  }) {
+    return Column(
+      key: const ValueKey('desktop-video-sidebar-sections'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _buildVideoSidebarSection(
+          title: 'Trim',
+          child: _buildDesktopVideoFilmstrip(),
+        ),
+        _buildVideoSidebarSection(
+          title: 'Adjust',
+          trailing: TextButton(
+            onPressed: _videoAdjustments.isNeutral ||
+                    !(_videoController?.value.isInitialized ?? false)
+                ? null
+                : () => setState(
+                      () => _videoAdjustments = _videoAdjustments.reset(),
+                    ),
+            style: TextButton.styleFrom(
+              minimumSize: const Size(44, 28),
+              padding: const EdgeInsets.symmetric(horizontal: 7),
+              foregroundColor: context.appThemeColors.text,
+              overlayColor: context.appThemeColors.text.withValues(alpha: 0.08),
+              disabledForegroundColor:
+                  context.appThemeColors.subtle.withValues(alpha: 0.46),
+              textStyle: const TextStyle(fontSize: 10.5),
+            ),
+            child: const Text('Reset'),
+          ),
+          child: IgnorePointer(
+            ignoring: !(_videoController?.value.isInitialized ?? false),
+            child: Opacity(
+              opacity:
+                  (_videoController?.value.isInitialized ?? false) ? 1 : 0.46,
+              child: _buildDesktopVideoAdjustments(),
+            ),
+          ),
+        ),
+        _buildVideoSidebarSection(
+          title: 'Export',
+          trailing: _buildVideoExportEstimate(),
+          child: IgnorePointer(
+            ignoring: !(_videoController?.value.isInitialized ?? false),
+            child: Opacity(
+              opacity:
+                  (_videoController?.value.isInitialized ?? false) ? 1 : 0.46,
+              child: _buildDesktopVideoExportSettings(),
+            ),
+          ),
+        ),
+        _buildMediaInfoPanel(includeComment: false),
+        Divider(height: 1, thickness: 1, color: context.appThemeColors.border),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          child: _buildCommentField(
+            panelAltColor: panelAltColor,
+            textColor: textColor,
+            subtleTextColor: subtleTextColor,
+            maxLines: 1,
+            minLines: 1,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDesktopVideoFilmstrip() {
+    final controller = _videoController;
+    if (controller == null || !controller.value.isInitialized) {
+      return SizedBox(
+        key: const ValueKey('desktop-video-filmstrip-pending'),
+        height: 68,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: context.appThemeColors.surfaceAlt,
+            borderRadius: BorderRadius.circular(5),
+          ),
+        ),
+      );
+    }
+
+    final duration = controller.value.duration;
+    final durationMs = duration.inMilliseconds;
+    Duration atFraction(double fraction) => Duration(
+          milliseconds: (durationMs * fraction.clamp(0.0, 1.0)).round(),
+        );
+
+    return VideoFilmstripTimeline(
+      key: const ValueKey('desktop-video-filmstrip'),
+      videoPath: _resolveVideoPath(widget.photo),
+      duration: duration,
+      position: controller.value.position,
+      trimStart: atFraction(_trimStartFrac),
+      trimEnd: atFraction(_trimEndFrac),
+      onSeek: (position) {
+        unawaited(controller.seekTo(position));
+      },
+      onRangeDragStart: () {
+        unawaited(controller.pause());
+      },
+      onRangeChanged: (range) {
+        final nextStart =
+            durationMs <= 0 ? 0.0 : range.start.inMilliseconds / durationMs;
+        final nextEnd =
+            durationMs <= 0 ? 1.0 : range.end.inMilliseconds / durationMs;
+        final position = controller.value.position;
+        final clampedPosition = position < range.start
+            ? range.start
+            : position > range.end
+                ? range.end
+                : position;
+        setState(() {
+          _trimStartFrac = nextStart.clamp(0.0, 1.0);
+          _trimEndFrac = nextEnd.clamp(0.0, 1.0);
+        });
+        if (clampedPosition != position) {
+          unawaited(controller.seekTo(clampedPosition));
+        }
+      },
+    );
+  }
+
+  Widget _buildDesktopVideoAdjustments() {
+    final value = _videoAdjustments;
+    String points(double number) =>
+        '${number >= 0 ? '+' : ''}${number.round()}';
+
+    return Column(
+      key: const ValueKey('desktop-video-adjustments'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        MiniSlider(
+          dense: true,
+          label: 'Exposure',
+          value: value.exposure,
+          min: VideoAdjustments.exposureMin,
+          max: VideoAdjustments.exposureMax,
+          divisions: 1000,
+          centerValue: 0,
+          format: (number) =>
+              '${number >= 0 ? '+' : ''}${number.toStringAsFixed(2)}',
+          onChanged: (number) => setState(
+            () => _videoAdjustments =
+                _videoAdjustments.copyWith(exposure: number),
+          ),
+        ),
+        MiniSlider(
+          dense: true,
+          label: 'Contrast',
+          value: value.contrast,
+          min: VideoAdjustments.uiPointMin,
+          max: VideoAdjustments.uiPointMax,
+          divisions: 200,
+          centerValue: 0,
+          format: points,
+          onChanged: (number) => setState(
+            () => _videoAdjustments =
+                _videoAdjustments.copyWith(contrast: number),
+          ),
+        ),
+        MiniSlider(
+          dense: true,
+          label: 'Highlights',
+          value: value.highlights,
+          min: VideoAdjustments.uiPointMin,
+          max: VideoAdjustments.uiPointMax,
+          divisions: 200,
+          centerValue: 0,
+          format: points,
+          onChanged: (number) => setState(
+            () => _videoAdjustments =
+                _videoAdjustments.copyWith(highlights: number),
+          ),
+        ),
+        MiniSlider(
+          dense: true,
+          label: 'Shadows',
+          value: value.shadows,
+          min: VideoAdjustments.uiPointMin,
+          max: VideoAdjustments.uiPointMax,
+          divisions: 200,
+          centerValue: 0,
+          format: points,
+          onChanged: (number) => setState(
+            () =>
+                _videoAdjustments = _videoAdjustments.copyWith(shadows: number),
+          ),
+        ),
+        MiniSlider(
+          dense: true,
+          label: 'Saturation',
+          value: value.saturation,
+          min: VideoAdjustments.uiPointMin,
+          max: VideoAdjustments.uiPointMax,
+          divisions: 200,
+          centerValue: 0,
+          trackGradient: const [
+            Color(0xFF71767B),
+            Color(0xFF9A9A94),
+            Color(0xFFB76D5F),
+          ],
+          format: points,
+          onChanged: (number) => setState(
+            () => _videoAdjustments =
+                _videoAdjustments.copyWith(saturation: number),
+          ),
+        ),
+        MiniSlider(
+          dense: true,
+          label: 'Temperature',
+          value: value.temperature,
+          min: VideoAdjustments.uiPointMin,
+          max: VideoAdjustments.uiPointMax,
+          divisions: 200,
+          centerValue: 0,
+          trackGradient: const [
+            Color(0xFF66809B),
+            Color(0xFF989894),
+            Color(0xFFB28D55),
+          ],
+          format: points,
+          onChanged: (number) => setState(
+            () => _videoAdjustments =
+                _videoAdjustments.copyWith(temperature: number),
+          ),
+        ),
+        if (!value.isNeutral) ...[
+          const SizedBox(height: 2),
+          Text(
+            'Save as new file renders adjustments. Cut video trims only.',
+            style: TextStyle(
+              color: context.appThemeColors.subtle,
+              fontSize: 10,
+              height: 1.25,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildVideoSidebarSection({
+    required String title,
+    required Widget child,
+    Widget? trailing,
+  }) {
+    final appColors = context.appThemeColors;
+    return Column(
+      key: ValueKey('desktop-video-section-${title.toLowerCase()}'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Divider(height: 1, thickness: 1, color: appColors.border),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 7),
+          child: Row(
+            children: [
+              Text(
+                title,
+                style: TextStyle(
+                  color: appColors.text,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (trailing != null) ...[
+                const Spacer(),
+                Flexible(child: trailing),
+              ],
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+          child: child,
+        ),
+      ],
+    );
+  }
+
   Widget _buildCommentAndDesktopActions({
     required Color panelAltColor,
     required Color textColor,
@@ -1442,6 +1926,29 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
 
   Widget _buildActionButtons() {
     final buttons = _buildSaveButtons();
+    if (_isVideo) {
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth < 260) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                buttons[0],
+                const SizedBox(height: 8),
+                buttons[1],
+              ],
+            );
+          }
+          return Row(
+            children: [
+              Expanded(child: buttons[0]),
+              const SizedBox(width: 12),
+              Expanded(child: buttons[1]),
+            ],
+          );
+        },
+      );
+    }
     return Row(
       children: [
         Expanded(child: buttons[0]),
@@ -1456,23 +1963,40 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
     final primaryStyle = ElevatedButton.styleFrom(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
     );
+    final videoPrimaryStyle = ElevatedButton.styleFrom(
+      backgroundColor: Colors.white.withValues(alpha: 0.94),
+      foregroundColor: Colors.black.withValues(alpha: 0.9),
+      disabledBackgroundColor: Colors.white.withValues(alpha: 0.28),
+      disabledForegroundColor: Colors.black.withValues(alpha: 0.46),
+      elevation: 0,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+      textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+    );
     final secondaryStyle = OutlinedButton.styleFrom(
       backgroundColor: appColors.surface.withValues(alpha: 0.92),
       foregroundColor: appColors.text,
       side: BorderSide(color: appColors.border),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
     );
+    final useDesktopVideoStyle = isDesktopPlatform &&
+        MediaQuery.sizeOf(context).width >= _wideLayoutBreakpoint;
 
     final buttons = _isVideo
         ? <Widget>[
             OutlinedButton(
-              onPressed: _saving ? null : _trimVideoToNewFile,
+              onPressed:
+                  _saving || !(_videoController?.value.isInitialized ?? false)
+                      ? null
+                      : _trimVideoToNewFile,
               style: secondaryStyle,
               child: const Text('Cut video'),
             ),
             ElevatedButton(
-              onPressed: _saving ? null : _exportVideoToNewFile,
-              style: primaryStyle,
+              onPressed:
+                  _saving || !(_videoController?.value.isInitialized ?? false)
+                      ? null
+                      : _exportVideoToNewFile,
+              style: useDesktopVideoStyle ? videoPrimaryStyle : primaryStyle,
               child: const Text('Save as new file'),
             ),
           ]
@@ -1509,6 +2033,280 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
           icon: const Icon(Iconsax.trash, color: Colors.red),
         ),
       ],
+    );
+  }
+
+  Widget _buildIosPhotoToolbar({
+    required Color panelColor,
+  }) {
+    return Material(
+      color: panelColor,
+      child: SafeArea(
+        top: false,
+        child: SizedBox(
+          height: 70,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+            children: [
+              _IosEditorToolButton(
+                key: const ValueKey('ios-editor-colors'),
+                icon: Icons.tune_rounded,
+                label: 'Colors',
+                selected: _iosTool == IosPhotoEditorTool.colors,
+                onTap: () => _toggleIosTool(IosPhotoEditorTool.colors),
+              ),
+              _IosEditorToolButton(
+                key: const ValueKey('ios-editor-crop'),
+                icon: Icons.crop_rotate_rounded,
+                label: 'Crop',
+                selected: _iosTool == IosPhotoEditorTool.crop,
+                onTap: () => _toggleIosTool(IosPhotoEditorTool.crop),
+              ),
+              _IosEditorToolButton(
+                key: const ValueKey('ios-editor-metadata'),
+                icon: Icons.tune_outlined,
+                label: 'Details',
+                selected: _iosTool == IosPhotoEditorTool.metadata,
+                onTap: () => _toggleIosTool(IosPhotoEditorTool.metadata),
+              ),
+              const SizedBox(width: 6),
+              _IosEditorToolButton(
+                key: const ValueKey('ios-editor-save-as'),
+                icon: Icons.add_photo_alternate_outlined,
+                label: 'Save as',
+                selected: false,
+                onTap: _saving ? null : () => _save(false),
+              ),
+              _IosEditorToolButton(
+                key: const ValueKey('ios-editor-overwrite'),
+                icon: Icons.save_outlined,
+                label: 'Overwrite',
+                selected: false,
+                onTap: _saving ? null : () => _save(true),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildIosFloatingPanel({
+    required Color panelColor,
+    required Color panelAltColor,
+    required Color textColor,
+    required Color subtleTextColor,
+  }) {
+    final tool = _iosTool;
+    if (tool == null || tool == IosPhotoEditorTool.crop) {
+      return const SizedBox.shrink();
+    }
+
+    final Widget content;
+    final double maxHeight;
+    switch (tool) {
+      case IosPhotoEditorTool.colors:
+        maxHeight = 282;
+        content = PhotoAdjustmentsPanel(
+          onRotateLeft: () {},
+          onRotateRight: () {},
+          onFlipX: () {},
+          useExposureControl: true,
+          showOpacity: false,
+          showTransforms: false,
+          showHistogram: false,
+          transparentBackground: true,
+          denseSliders: true,
+          extraActions: [
+            IconButton(
+              key: const ValueKey('ios-colors-histogram-toggle'),
+              tooltip: 'Histogram',
+              visualDensity: VisualDensity.compact,
+              onPressed: () {
+                setState(() => _showColorsHistogram = !_showColorsHistogram);
+                if (_showColorsHistogram) _scheduleHistogram();
+              },
+              icon: Icon(
+                Icons.show_chart_rounded,
+                color:
+                    _showColorsHistogram ? context.appThemeColors.accent : null,
+              ),
+            ),
+          ],
+          brightness: 1,
+          exposure: _exposure,
+          saturation: _saturation,
+          temp: _temp,
+          tint: _tint,
+          hue: _hue,
+          contrast: _contrast,
+          opacity: 1,
+          highlights: _highlights,
+          shadows: _shadows,
+          whites: _whites,
+          blacks: _blacks,
+          onBrightnessChanged: (_) {},
+          onExposureChanged: (v) => _setEditAdjustment(() => _exposure = v),
+          onSaturationChanged: (v) => _setEditAdjustment(() => _saturation = v),
+          onTempChanged: (v) => _setEditAdjustment(() => _temp = v),
+          onTintChanged: (v) => _setEditAdjustment(() => _tint = v),
+          onHueChanged: (v) => _setEditAdjustment(() => _hue = v),
+          onContrastChanged: (v) => _setEditAdjustment(() => _contrast = v),
+          onHighlightsChanged: (v) => _setEditAdjustment(() => _highlights = v),
+          onShadowsChanged: (v) => _setEditAdjustment(() => _shadows = v),
+          onWhitesChanged: (v) => _setEditAdjustment(() => _whites = v),
+          onBlacksChanged: (v) => _setEditAdjustment(() => _blacks = v),
+          onOpacityChanged: (_) {},
+          onReset: () => _setEditAdjustment(() {
+            _exposure = 0;
+            _saturation = 0;
+            _temp = 0;
+            _tint = 0;
+            _hue = 0;
+            _contrast = 0;
+            _highlights = 0;
+            _shadows = 0;
+            _whites = 0;
+            _blacks = 0;
+          }),
+          vertical: true,
+        );
+      case IosPhotoEditorTool.metadata:
+        maxHeight = 330;
+        content = Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildCommentField(
+                panelAltColor: panelAltColor,
+                textColor: textColor,
+                subtleTextColor: subtleTextColor,
+                maxLines: 3,
+                minLines: 1,
+              ),
+              const SizedBox(height: 8),
+              _buildMediaInfoPanel(
+                  includeCompression: true, includeComment: false),
+              SizedBox(
+                height: 36,
+                child: PhotoTagsViewWidget(photo: widget.photo),
+              ),
+              Align(
+                alignment: Alignment.centerRight,
+                child: _buildMetadataActionControls(),
+              ),
+            ],
+          ),
+        );
+      case IosPhotoEditorTool.crop:
+        return const SizedBox.shrink();
+    }
+
+    return Positioned(
+      left: 12,
+      right: 12,
+      bottom: 12,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxHeight),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(18),
+          child: BackdropFilter(
+            filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+            child: Material(
+              color: panelColor.withValues(alpha: 0.82),
+              elevation: 12,
+              child: SingleChildScrollView(child: content),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildIosCropControls(Color panelColor) {
+    if (_iosTool != IosPhotoEditorTool.crop) return const SizedBox.shrink();
+    return Positioned(
+      left: 12,
+      right: 12,
+      bottom: 12,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(18),
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+          child: Material(
+            color: panelColor.withValues(alpha: 0.84),
+            elevation: 12,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  IconButton(
+                    tooltip: 'Rotate left',
+                    onPressed: () => setState(() => _rotation -= math.pi / 2),
+                    icon: const Icon(Icons.rotate_left_rounded),
+                  ),
+                  IconButton(
+                    tooltip: 'Rotate right',
+                    onPressed: () => setState(() => _rotation += math.pi / 2),
+                    icon: const Icon(Icons.rotate_right_rounded),
+                  ),
+                  IconButton(
+                    tooltip: 'Flip horizontal',
+                    onPressed: () => setState(() => _flipX = !_flipX),
+                    icon: const Icon(Icons.flip_rounded),
+                  ),
+                  IconButton(
+                    tooltip: 'Flip vertical',
+                    onPressed: () => setState(() => _flipY = !_flipY),
+                    icon: const Icon(Icons.flip_camera_android_rounded),
+                  ),
+                  TextButton(
+                    onPressed: () => _toggleIosTool(IosPhotoEditorTool.crop),
+                    child: const Text('Done'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildIosHistogram(Color panelColor) {
+    if (_iosTool != IosPhotoEditorTool.colors || !_showColorsHistogram) {
+      return const SizedBox.shrink();
+    }
+    return Positioned(
+      left: 16,
+      width: MediaQuery.sizeOf(context).width * 2 / 3,
+      top: 12,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+          child: Material(
+            key: const ValueKey('ios-editor-histogram-overlay'),
+            color: panelColor.withValues(alpha: 0.68),
+            elevation: 8,
+            child: _histogram == null
+                ? const SizedBox(
+                    height: 92,
+                    child: Center(
+                      child: SizedBox.square(
+                        dimension: 22,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    ),
+                  )
+                : EditHistogramView(histogram: _histogram!, compact: true),
+          ),
+        ),
+      ),
     );
   }
 
@@ -1630,30 +2428,41 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
           ignoring: _saving,
           child: Opacity(
             opacity: _saving ? 0.6 : 1.0,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    'Actions',
-                    style: TextStyle(
-                      color: context.appThemeColors.subtle,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 0.7,
-                    ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (_isVideo)
+                  Divider(
+                    height: 1,
+                    thickness: 1,
+                    color: context.appThemeColors.border,
                   ),
-                  const SizedBox(height: 4),
-                  SizedBox(
-                    height: 32,
-                    child: PhotoTagsViewWidget(photo: widget.photo),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        'Actions',
+                        style: TextStyle(
+                          color: context.appThemeColors.subtle,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.7,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      SizedBox(
+                        height: 32,
+                        child: PhotoTagsViewWidget(photo: widget.photo),
+                      ),
+                      Center(child: _buildMetadataActionControls()),
+                      const SizedBox(height: 4),
+                      _buildActionButtons(),
+                    ],
                   ),
-                  Center(child: _buildMetadataActionControls()),
-                  const SizedBox(height: 4),
-                  _buildActionButtons(),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ),
@@ -1724,7 +2533,14 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
     final appColors = context.appThemeColors;
     final colorScheme = theme.colorScheme;
     final bool isDark = theme.brightness == Brightness.dark;
-    final editorBackground = _isVideo ? appColors.surface : appColors.canvas;
+    final isDesktopVideoLayout = _isVideo &&
+        isDesktopPlatform &&
+        MediaQuery.sizeOf(context).width >= _wideLayoutBreakpoint;
+    final editorBackground = isDesktopVideoLayout
+        ? Colors.black
+        : _isVideo
+            ? appColors.surface
+            : appColors.canvas;
     final panelColor =
         appColors.surface.withValues(alpha: isDark ? 0.94 : 0.98);
     final panelAltColor =
@@ -1732,6 +2548,10 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
     final textColor = appColors.text;
     final subtleTextColor = appColors.subtle;
     final accentColor = appColors.accent;
+    final useIosPhotoLayout = useIosPhotoEditorLayout(
+      isIos: isAppleMobilePlatform,
+      isVideo: _isVideo,
+    );
     final useBottomLayout = !isDesktopPlatform ||
         MediaQuery.sizeOf(context).width < _wideLayoutBreakpoint;
 
@@ -1741,98 +2561,113 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
       child: Scaffold(
         resizeToAvoidBottomInset: true,
         backgroundColor: editorBackground,
-        appBar: isMacOSDesktop
-            ? MacosTopBar(
-                onToggleSidebar: () {},
-                onOpenNewWindow: () {},
-                onBack: () => Navigator.of(context).pop(),
-                onForward: () {},
-                canGoBack: true,
-                canGoForward: false,
-                onUpload: () => Navigator.push(
-                  context,
-                  PageRouteBuilder(
-                    pageBuilder: (_, __, ___) => const UploadScreen(),
-                    transitionsBuilder: (_, __, ___, child) => child,
-                  ),
-                ),
-                onAllPhotos: () => Navigator.pushNamed(context, '/all_photos'),
-                onCollages: () => Navigator.pushNamed(context, '/my_collages'),
-                onTags: () => Navigator.pushNamed(context, '/all_tags'),
-                onSettings: _openSettings,
-                title: 'EDIT',
-                rightAfterSettings: IconButton(
-                  tooltip: 'Close editor',
-                  onPressed: _saving ? null : () => Navigator.of(context).pop(),
-                  icon: Icon(
-                    Icons.close_rounded,
-                    size: 18,
-                    color: MacosPalette.subtle(context),
-                  ),
-                  splashRadius: 16,
-                  visualDensity: VisualDensity.compact,
-                ),
-                centerActions: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 420),
-                  child: Text(
-                    widget.photo.fileName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: MacosPalette.subtle(context),
+        appBar: useIosPhotoLayout && _iosChromeHidden
+            ? null
+            : isMacOSDesktop
+                ? MacosTopBar(
+                    onToggleSidebar: () {},
+                    onOpenNewWindow: () {},
+                    onBack: () => Navigator.of(context).pop(),
+                    onForward: () {},
+                    canGoBack: true,
+                    canGoForward: false,
+                    onUpload: () => Navigator.push(
+                      context,
+                      PageRouteBuilder(
+                        pageBuilder: (_, __, ___) => const UploadScreen(),
+                        transitionsBuilder: (_, __, ___, child) => child,
+                      ),
                     ),
-                  ),
-                ),
-              )
-            : AppBar(
-                title: const Text('EDIT'),
-                actions: [
-                  IconButton(
-                    icon: const Icon(Icons.close),
-                    onPressed:
-                        _saving ? null : () => Navigator.of(context).pop(),
+                    onAllPhotos: () =>
+                        Navigator.pushNamed(context, '/all_photos'),
+                    onCollages: () =>
+                        Navigator.pushNamed(context, '/my_collages'),
+                    onConcepts: () => Navigator.pushNamed(context, '/concepts'),
+                    onTags: () => Navigator.pushNamed(context, '/all_tags'),
+                    onSettings: _openSettings,
+                    title: 'EDIT',
+                    rightAfterSettings: IconButton(
+                      tooltip: 'Close editor',
+                      onPressed:
+                          _saving ? null : () => Navigator.of(context).pop(),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 18,
+                        color: MacosPalette.subtle(context),
+                      ),
+                      splashRadius: 16,
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    centerActions: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 420),
+                      child: Text(
+                        widget.photo.fileName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: MacosPalette.subtle(context),
+                        ),
+                      ),
+                    ),
                   )
-                ],
-              ),
-        bottomNavigationBar: useBottomLayout
-            ? AnimatedPadding(
-                duration: const Duration(milliseconds: 180),
-                curve: Curves.easeOut,
-                padding: EdgeInsets.only(
-                  bottom: isMacOSDesktop
-                      ? 0.0
-                      : MediaQuery.viewInsetsOf(context).bottom,
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _buildEditorPanels(
-                      bottomLayout: true,
-                      panelAltColor: panelAltColor,
-                      textColor: textColor,
-                      subtleTextColor: subtleTextColor,
-                      accentColor: accentColor,
-                      colorScheme: colorScheme,
-                    ),
-                    _buildBottomActionBar(
-                      panelColor: panelColor,
-                      panelAltColor: panelAltColor,
-                      textColor: textColor,
-                      subtleTextColor: subtleTextColor,
-                      accentColor: accentColor,
-                      colorScheme: colorScheme,
-                    ),
-                  ],
-                ),
-              )
-            : null,
+                : AppBar(
+                    title: const Text('EDIT'),
+                    actions: [
+                      IconButton(
+                        icon: const Icon(Icons.close),
+                        onPressed:
+                            _saving ? null : () => Navigator.of(context).pop(),
+                      )
+                    ],
+                  ),
+        bottomNavigationBar: useIosPhotoLayout && _iosChromeHidden
+            ? null
+            : useIosPhotoLayout
+                ? _buildIosPhotoToolbar(
+                    panelColor: panelColor,
+                  )
+                : useBottomLayout
+                    ? AnimatedPadding(
+                        duration: const Duration(milliseconds: 180),
+                        curve: Curves.easeOut,
+                        padding: EdgeInsets.only(
+                          bottom: isMacOSDesktop
+                              ? 0.0
+                              : MediaQuery.viewInsetsOf(context).bottom,
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _buildEditorPanels(
+                              bottomLayout: true,
+                              panelAltColor: panelAltColor,
+                              textColor: textColor,
+                              subtleTextColor: subtleTextColor,
+                              accentColor: accentColor,
+                              colorScheme: colorScheme,
+                            ),
+                            _buildBottomActionBar(
+                              panelColor: panelColor,
+                              panelAltColor: panelAltColor,
+                              textColor: textColor,
+                              subtleTextColor: subtleTextColor,
+                              accentColor: accentColor,
+                              colorScheme: colorScheme,
+                            ),
+                          ],
+                        ),
+                      )
+                    : null,
         body: LayoutBuilder(
           builder: (context, _) {
             final showSidebar = !useBottomLayout;
             return GestureDetector(
               behavior: HitTestBehavior.translucent,
-              onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
+              onTap: () {
+                FocusManager.instance.primaryFocus?.unfocus();
+                if (useIosPhotoLayout) _toggleIosChrome();
+              },
               child: Stack(
                 fit: StackFit.expand,
                 children: [
@@ -1842,15 +2677,27 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
                       Expanded(
                         child: Stack(
                           children: [
-                            Positioned.fill(
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              top: 0,
+                              bottom: useIosPhotoLayout &&
+                                      !_iosChromeHidden &&
+                                      _iosTool == IosPhotoEditorTool.crop
+                                  ? 82
+                                  : 0,
                               child: _isVideo
                                   ? _buildVideoEditor()
                                   : Transform(
                                       alignment: Alignment.center,
                                       transform: Matrix4.identity()
                                         ..rotateZ(_rotation)
-                                        ..scale(_flipX ? -1.0 : 1.0,
-                                            _flipY ? -1.0 : 1.0),
+                                        ..scaleByDouble(
+                                          _flipX ? -1.0 : 1.0,
+                                          _flipY ? -1.0 : 1.0,
+                                          1.0,
+                                          1.0,
+                                        ),
                                       child: ExtendedImage.file(
                                         File(path),
                                         fit: BoxFit.contain,
@@ -1902,18 +2749,37 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
                                             20,
                                             20,
                                           ),
-                                          hitTestSize: 20,
+                                          hitTestSize: useIosPhotoLayout &&
+                                                  (_iosChromeHidden ||
+                                                      _iosTool !=
+                                                          IosPhotoEditorTool
+                                                              .crop)
+                                              ? 0
+                                              : 20,
+                                          cornerSize: useIosPhotoLayout &&
+                                                  (_iosChromeHidden ||
+                                                      _iosTool !=
+                                                          IosPhotoEditorTool
+                                                              .crop)
+                                              ? Size.zero
+                                              : const Size(30, 5),
                                           cornerColor: textColor,
                                           lineColor: subtleTextColor,
                                           initCropRectType:
                                               InitCropRectType.imageRect,
-                                          cropLayerPainter:
-                                              const EditorCropLayerPainter(),
+                                          cropLayerPainter: useIosPhotoLayout &&
+                                                  (_iosChromeHidden ||
+                                                      _iosTool !=
+                                                          IosPhotoEditorTool
+                                                              .crop)
+                                              ? const _HiddenCropLayerPainter()
+                                              : const EditorCropLayerPainter(),
                                         ),
                                       ),
                                     ),
                             ),
-                            if (widget.hasPrevious)
+                            if (widget.hasPrevious &&
+                                (!useIosPhotoLayout || !_iosChromeHidden))
                               Positioned(
                                 left: 12,
                                 top: 0,
@@ -1925,7 +2791,8 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
                                   ),
                                 ),
                               ),
-                            if (widget.hasNext)
+                            if (widget.hasNext &&
+                                (!useIosPhotoLayout || !_iosChromeHidden))
                               Positioned(
                                 right: 12,
                                 top: 0,
@@ -1954,6 +2821,16 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
                         ),
                     ],
                   ),
+                  if (useIosPhotoLayout && !_iosChromeHidden) ...[
+                    _buildIosHistogram(panelColor),
+                    _buildIosFloatingPanel(
+                      panelColor: panelColor,
+                      panelAltColor: panelAltColor,
+                      textColor: textColor,
+                      subtleTextColor: subtleTextColor,
+                    ),
+                    _buildIosCropControls(panelColor),
+                  ],
                   if (_saving) ...[
                     Positioned.fill(
                       child: AbsorbPointer(
@@ -1978,11 +2855,14 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              const SizedBox(
+                              SizedBox(
                                 width: 28,
                                 height: 28,
-                                child:
-                                    CircularProgressIndicator(strokeWidth: 3),
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 3,
+                                  color:
+                                      isDesktopVideoLayout ? textColor : null,
+                                ),
                               ),
                               const SizedBox(height: 12),
                               Text(
@@ -2033,7 +2913,14 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
       future: _videoInit,
       builder: (context, snapshot) {
         if (snapshot.connectionState != ConnectionState.done) {
-          return const Center(child: CircularProgressIndicator());
+          return Center(
+            child: CircularProgressIndicator(
+              color: isDesktopPlatform &&
+                      MediaQuery.sizeOf(context).width >= _wideLayoutBreakpoint
+                  ? context.appThemeColors.text
+                  : null,
+            ),
+          );
         }
         final controller = _videoController;
         if (controller == null || !controller.value.isInitialized) {
@@ -2045,57 +2932,153 @@ class _PhotoEditorOverlayState extends State<PhotoEditorOverlay> {
           );
         }
 
-        return Center(
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: context.appThemeColors.surfaceAlt,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: context.appThemeColors.border),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: AspectRatio(
-                aspectRatio: controller.value.aspectRatio,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(10),
-                  child: ColoredBox(
-                    color: Colors.black,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: _toggleVideoPlayback,
-                      child: Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          VideoPlayer(controller),
-                          if (!controller.value.isPlaying)
-                            DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.42),
-                                shape: BoxShape.circle,
-                              ),
-                              child: const Padding(
-                                padding: EdgeInsets.all(12),
-                                child: Icon(
-                                  Icons.play_arrow_rounded,
-                                  color: Colors.white,
-                                  size: 40,
-                                ),
-                              ),
-                            ),
-                        ],
+        final playbackSurface = ColoredBox(
+          color: Colors.black,
+          child: Semantics(
+            button: true,
+            label: controller.value.isPlaying ? 'Pause video' : 'Play video',
+            child: GestureDetector(
+              key: const ValueKey('video-canvas-playback-toggle'),
+              behavior: HitTestBehavior.opaque,
+              onTap: _toggleVideoPlayback,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  Positioned.fill(
+                    child: _videoAdjustments.isNeutral
+                        ? VideoPlayer(controller)
+                        : ColorFiltered(
+                            colorFilter: _videoAdjustments.previewColorFilter,
+                            child: VideoPlayer(controller),
+                          ),
+                  ),
+                  if (!controller.value.isPlaying)
+                    DecoratedBox(
+                      key: const ValueKey('video-canvas-play-affordance'),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.46),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.72),
+                        ),
+                      ),
+                      child: const SizedBox.square(
+                        dimension: 64,
+                        child: Icon(
+                          Icons.play_arrow_rounded,
+                          color: Colors.white,
+                          size: 38,
+                        ),
                       ),
                     ),
+                ],
+              ),
+            ),
+          ),
+        );
+        final useDesktopCanvas = isDesktopPlatform &&
+            MediaQuery.sizeOf(context).width >= _wideLayoutBreakpoint;
+        if (!useDesktopCanvas) {
+          return Center(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: context.appThemeColors.surfaceAlt,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: context.appThemeColors.border),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: AspectRatio(
+                  aspectRatio: controller.value.aspectRatio,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: playbackSurface,
                   ),
                 ),
               ),
             ),
+          );
+        }
+
+        return Center(
+          child: AspectRatio(
+            aspectRatio: controller.value.aspectRatio,
+            child: playbackSurface,
           ),
         );
       },
     );
   }
 
-  Widget _buildVideoExportSettingsPanel() {
+  Widget _buildVideoExportEstimate() {
+    final estimate = _estimateVideoExportSizeBytes();
+    if (estimate == null) return const SizedBox.shrink();
+    return Text(
+      'Est. ${_formatBytes(estimate)}',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        color: context.appThemeColors.subtle,
+        fontSize: 10.5,
+        fontWeight: FontWeight.w500,
+      ),
+    );
+  }
+
+  Widget _buildDesktopVideoExportSettings() {
+    return Column(
+      key: const ValueKey('desktop-video-export-controls'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _VideoExportSettingRow<_VideoExportQuality>(
+          label: 'Quality',
+          value: _videoExportQuality,
+          options: const [
+            _VideoSegmentOption(_VideoExportQuality.balanced, 'Balanced'),
+            _VideoSegmentOption(_VideoExportQuality.small, 'Small'),
+            _VideoSegmentOption(_VideoExportQuality.tiny, 'Tiny'),
+          ],
+          onChanged: (value) => setState(() => _videoExportQuality = value),
+        ),
+        const SizedBox(height: 8),
+        _VideoExportSettingRow<_VideoExportSize>(
+          label: 'Resolution',
+          value: _videoExportSize,
+          options: const [
+            _VideoSegmentOption(_VideoExportSize.original, 'Original'),
+            _VideoSegmentOption(_VideoExportSize.p1080, '1080p'),
+            _VideoSegmentOption(_VideoExportSize.p720, '720p'),
+            _VideoSegmentOption(_VideoExportSize.p480, '480p'),
+          ],
+          onChanged: (value) => setState(() => _videoExportSize = value),
+        ),
+        const SizedBox(height: 8),
+        _VideoExportSettingRow<_VideoExportFps>(
+          label: 'Frame rate',
+          value: _videoExportFps,
+          options: const [
+            _VideoSegmentOption(_VideoExportFps.original, 'Keep'),
+            _VideoSegmentOption(_VideoExportFps.fps30, '30'),
+            _VideoSegmentOption(_VideoExportFps.fps24, '24'),
+          ],
+          onChanged: (value) => setState(() => _videoExportFps = value),
+        ),
+        const SizedBox(height: 8),
+        _VideoExportSettingRow<_VideoExportAudio>(
+          label: 'Audio',
+          value: _videoExportAudio,
+          options: const [
+            _VideoSegmentOption(_VideoExportAudio.keep, 'Keep'),
+            _VideoSegmentOption(_VideoExportAudio.mute, 'Mute'),
+          ],
+          onChanged: (value) => setState(() => _videoExportAudio = value),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildLegacyVideoExportSettingsPanel() {
     final est = _estimateVideoExportSizeBytes();
     final appColors = context.appThemeColors;
     return Container(
@@ -2371,6 +3354,177 @@ class _EditorNavButton extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _IosEditorToolButton extends StatelessWidget {
+  const _IosEditorToolButton({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.appThemeColors;
+    final activeColor = colors.accent;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      child: Semantics(
+        button: true,
+        selected: selected,
+        label: label,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            constraints: const BoxConstraints(minWidth: 66),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+            decoration: BoxDecoration(
+              color: selected
+                  ? activeColor.withValues(alpha: 0.18)
+                  : Colors.transparent,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  icon,
+                  size: 22,
+                  color: selected ? activeColor : colors.subtle,
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  label,
+                  maxLines: 1,
+                  style: TextStyle(
+                    color: selected ? colors.text : colors.subtle,
+                    fontSize: 10,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _HiddenCropLayerPainter extends EditorCropLayerPainter {
+  const _HiddenCropLayerPainter();
+
+  @override
+  void paint(
+    Canvas canvas,
+    Size size,
+    ExtendedImageCropLayerPainter painter,
+    Rect rect,
+  ) {}
+}
+
+class _VideoSegmentOption<T> {
+  const _VideoSegmentOption(this.value, this.label);
+
+  final T value;
+  final String label;
+}
+
+class _VideoExportSettingRow<T> extends StatelessWidget {
+  const _VideoExportSettingRow({
+    required this.label,
+    required this.value,
+    required this.options,
+    required this.onChanged,
+  });
+
+  final String label;
+  final T value;
+  final List<_VideoSegmentOption<T>> options;
+  final ValueChanged<T> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final appColors = context.appThemeColors;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          label,
+          style: TextStyle(
+            color: appColors.subtle,
+            fontSize: 10.5,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Container(
+          key: ValueKey('video-export-segments-${label.toLowerCase()}'),
+          height: 30,
+          padding: const EdgeInsets.all(2),
+          decoration: BoxDecoration(
+            color: appColors.surfaceAlt,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: appColors.border),
+          ),
+          child: Row(
+            children: [
+              for (final option in options)
+                Expanded(
+                  child: Semantics(
+                    button: true,
+                    selected: option.value == value,
+                    label: '$label: ${option.label}',
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(6),
+                      overlayColor: WidgetStatePropertyAll(
+                        appColors.text.withValues(alpha: 0.08),
+                      ),
+                      onTap: () => onChanged(option.value),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 120),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: option.value == value
+                              ? Colors.white.withValues(alpha: 0.92)
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          option.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.fade,
+                          softWrap: false,
+                          style: TextStyle(
+                            color: option.value == value
+                                ? Colors.black.withValues(alpha: 0.88)
+                                : appColors.subtle,
+                            fontSize: 10.5,
+                            fontWeight: option.value == value
+                                ? FontWeight.w600
+                                : FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

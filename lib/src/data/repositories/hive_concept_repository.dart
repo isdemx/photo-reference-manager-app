@@ -3,10 +3,12 @@ import 'dart:io';
 
 import 'package:hive/hive.dart';
 import 'package:path/path.dart' as p;
+import 'package:photographers_reference_app/src/domain/entities/collage.dart';
 import 'package:photographers_reference_app/src/domain/entities/concept.dart';
 import 'package:photographers_reference_app/src/domain/repositories/concept_repository.dart';
 import 'package:photographers_reference_app/src/domain/repositories/photo_deletion_observer.dart';
 import 'package:photographers_reference_app/src/storage/concept_storage_contract.dart';
+import 'package:uuid/uuid.dart';
 
 /// Persistent C03 implementation of the C02 aggregate contract.
 ///
@@ -25,6 +27,9 @@ class HiveConceptRepository
     required this.memo,
     required this.assets,
     required this.lifecycle,
+    required this.memoTemplates,
+    required this.checklistTemplates,
+    required this.checklistItems,
     this.documentsDirectory,
     this.beforePhotoDeletionCompletion,
     this.beforeManagedMediaDeletion,
@@ -40,6 +45,9 @@ class HiveConceptRepository
   final Box<CanvasInstance> instances;
   final Box<ShootMemo> memo;
   final Box<ManagedMediaAsset> assets;
+  final Box<MemoTemplate> memoTemplates;
+  final Box<ChecklistTemplate> checklistTemplates;
+  final Box<ConceptChecklistItem> checklistItems;
 
   /// Small durable outbox for cross-aggregate Photo deletion intents.
   final Box<dynamic> lifecycle;
@@ -66,6 +74,7 @@ class HiveConceptRepository
   Future<void> _memoMutationTail = Future<void>.value();
   Future<void> _canvasMutationTail = Future<void>.value();
   static const String _memoKey = 'global';
+  String _conceptMemoKey(String id) => 'concept:$id';
   static const String _photoDeletionIntentPrefix = 'photo_deletion_intent:';
   static const String _memoAssetCleanupIntentPrefix =
       'memo_asset_cleanup_intent:';
@@ -93,13 +102,21 @@ class HiveConceptRepository
         .where((document) => document.conceptId == conceptId)
         .map((document) => document.id)
         .toSet();
-    final ownedAssets = assets.values
+    final ownedCoverAssets = assets.values
         .where(
           (asset) =>
               asset.owner == ManagedMediaOwner.conceptCover &&
               asset.ownerId == conceptId,
         )
         .toList();
+    final memoAssetIds = _memoAssetIds(
+        memo.get(_conceptMemoKey(conceptId)) ?? ShootMemo(blocks: const []));
+    final memoOwnedAssets = assets.values
+        .where((asset) =>
+            asset.owner == ManagedMediaOwner.shootMemo &&
+            asset.ownerId == 'concept_$conceptId')
+        .map((asset) => asset.id)
+        .toSet();
 
     await Future.wait(<Future<void>>[
       for (final reference in references.values
@@ -112,6 +129,11 @@ class HiveConceptRepository
       for (final todo
           in todos.values.where((todo) => todo.conceptId == conceptId).toList())
         todos.delete(todo.id),
+      for (final item in checklistItems.values
+          .where((item) => item.conceptId == conceptId)
+          .toList())
+        checklistItems.delete(item.id),
+      memo.delete(_conceptMemoKey(conceptId)),
       for (final document in documents.values
           .where((document) => document.conceptId == conceptId)
           .toList())
@@ -120,12 +142,14 @@ class HiveConceptRepository
           .where((instance) => documentIds.contains(instance.documentId))
           .toList())
         instances.delete(instance.id),
-      for (final asset in ownedAssets) assets.delete(asset.id),
+      for (final asset in ownedCoverAssets) assets.delete(asset.id),
       concepts.delete(conceptId),
     ]);
-    for (final asset in ownedAssets) {
+    for (final asset in ownedCoverAssets) {
       await _deleteAssetFileIfUnreferenced(asset);
     }
+    await _cleanupMemoAssetsAfterCommit(
+        <String>{...memoAssetIds, ...memoOwnedAssets});
   }
 
   @override
@@ -249,6 +273,270 @@ class HiveConceptRepository
   }
 
   @override
+  Future<List<ConceptReference>> getReferencesForTab(
+    String conceptId,
+    String tabKey,
+  ) async {
+    _requireConcept(conceptId);
+    if (tabKey == ConceptTabKey.all) return getReferences(conceptId);
+    if (tabKey == ConceptTabKey.todo) {
+      final byId = <String, ConceptReference>{
+        for (final reference in references.values)
+          if (reference.conceptId == conceptId) reference.id: reference,
+      };
+      final ordered = await getTodos(conceptId);
+      return <ConceptReference>[
+        for (final todo in ordered)
+          if (byId[todo.referenceId] case final reference?) reference,
+      ];
+    }
+    final tabId = _requireNamedTabKey(conceptId, tabKey);
+    final result = references.values
+        .where((reference) =>
+            reference.conceptId == conceptId &&
+            reference.belongsToNamedTab(tabId))
+        .toList();
+    result.sort(
+        (a, b) => a.namedTabOrder(tabId).compareTo(b.namedTabOrder(tabId)));
+    return result;
+  }
+
+  @override
+  Future<void> reorderReferences(
+    String conceptId,
+    String tabKey,
+    List<String> orderedReferenceIds,
+  ) async {
+    final current = await getReferencesForTab(conceptId, tabKey);
+    _validateCompleteReferenceOrder(current, orderedReferenceIds);
+    if (tabKey == ConceptTabKey.todo) {
+      final todoByReferenceId = <String, ConceptTodo>{
+        for (final todo in todos.values)
+          if (todo.conceptId == conceptId) todo.referenceId: todo,
+      };
+      await todos.putAll(<String, ConceptTodo>{
+        for (var index = 0; index < orderedReferenceIds.length; index++)
+          todoByReferenceId[orderedReferenceIds[index]]!.id:
+              todoByReferenceId[orderedReferenceIds[index]]!
+                  .copyWith(order: index),
+      });
+      return;
+    }
+    await references.putAll(<String, ConceptReference>{
+      for (var index = 0; index < orderedReferenceIds.length; index++)
+        orderedReferenceIds[index]: tabKey == ConceptTabKey.all
+            ? references.get(orderedReferenceIds[index])!.copyWith(order: index)
+            : references.get(orderedReferenceIds[index])!.copyWith(
+                namedTabOrders: <String, int>{
+                  ...references.get(orderedReferenceIds[index])!.namedTabOrders,
+                  _requireNamedTabKey(conceptId, tabKey): index,
+                },
+              ),
+    });
+  }
+
+  @override
+  Future<void> addReferencesToTab(
+    String conceptId,
+    String targetTabKey,
+    List<String> orderedReferenceIds,
+  ) async {
+    final adding = _requireTransferReferences(conceptId, orderedReferenceIds);
+    if (targetTabKey == ConceptTabKey.all || adding.isEmpty) return;
+    if (targetTabKey == ConceptTabKey.todo) {
+      final existing = await getTodos(conceptId);
+      final existingIds = existing.map((todo) => todo.referenceId).toSet();
+      var order = existing.length;
+      final additions = <String, ConceptTodo>{};
+      for (final reference in adding) {
+        if (!existingIds.add(reference.id)) continue;
+        final todo = ConceptTodo(
+          id: const Uuid().v4(),
+          conceptId: conceptId,
+          referenceId: reference.id,
+          order: order++,
+        );
+        additions[todo.id] = todo;
+      }
+      await todos.putAll(additions);
+      return;
+    }
+    final tabId = _requireNamedTabKey(conceptId, targetTabKey);
+    final current = await getReferencesForTab(conceptId, targetTabKey);
+    var order = current.length;
+    final additions = <String, ConceptReference>{};
+    for (final reference in adding) {
+      if (reference.belongsToNamedTab(tabId)) continue;
+      additions[reference.id] = reference.copyWith(
+        namedTabOrders: <String, int>{
+          ...reference.namedTabOrders,
+          tabId: order++,
+        },
+      );
+    }
+    await references.putAll(additions);
+  }
+
+  @override
+  Future<void> moveReferencesBetweenTabs(
+    String conceptId,
+    String sourceTabKey,
+    String targetTabKey,
+    List<String> orderedReferenceIds,
+  ) async {
+    if (sourceTabKey == targetTabKey) return;
+    await addReferencesToTab(conceptId, targetTabKey, orderedReferenceIds);
+    if (sourceTabKey == ConceptTabKey.all) return;
+    final selected = orderedReferenceIds.toSet();
+    if (sourceTabKey == ConceptTabKey.todo) {
+      await Future.wait(<Future<void>>[
+        for (final todo in todos.values
+            .where((todo) =>
+                todo.conceptId == conceptId &&
+                selected.contains(todo.referenceId))
+            .toList())
+          todos.delete(todo.id),
+      ]);
+      await _normalizeTodos(conceptId);
+      return;
+    }
+    final sourceTabId = _requireNamedTabKey(conceptId, sourceTabKey);
+    final updates = <String, ConceptReference>{};
+    for (final reference in references.values) {
+      if (!selected.contains(reference.id) ||
+          !reference.belongsToNamedTab(sourceTabId)) {
+        continue;
+      }
+      final memberships = Map<String, int>.of(reference.namedTabOrders)
+        ..remove(sourceTabId);
+      updates[reference.id] = reference.copyWith(
+        clearTabId: reference.tabId == sourceTabId,
+        namedTabOrders: memberships,
+      );
+    }
+    await references.putAll(updates);
+    await _normalizeNamedTab(conceptId, sourceTabId);
+  }
+
+  @override
+  Future<void> transferReferencesToTab(
+    String conceptId,
+    String targetTabKey,
+    List<String> orderedReferenceIds,
+  ) async {
+    final moving = _requireTransferReferences(conceptId, orderedReferenceIds);
+    if (targetTabKey == ConceptTabKey.all) {
+      final movingIds = orderedReferenceIds.toSet();
+      final sourceTabIds =
+          moving.expand((reference) => reference.namedTabOrders.keys).toSet();
+      final staged = <String, ConceptReference>{
+        for (final reference in moving)
+          reference.id: reference.copyWith(
+            clearTabId: true,
+            namedTabOrders: const <String, int>{},
+          ),
+      };
+      for (final sourceTabId in sourceTabIds) {
+        final retained = references.values
+            .where((reference) =>
+                reference.conceptId == conceptId &&
+                reference.belongsToNamedTab(sourceTabId) &&
+                !movingIds.contains(reference.id))
+            .toList()
+          ..sort((a, b) => a
+              .namedTabOrder(sourceTabId)
+              .compareTo(b.namedTabOrder(sourceTabId)));
+        for (var index = 0; index < retained.length; index++) {
+          staged[retained[index].id] = retained[index].copyWith(
+            namedTabOrders: <String, int>{
+              ...retained[index].namedTabOrders,
+              sourceTabId: index,
+            },
+          );
+        }
+      }
+      await references.putAll(staged);
+      return;
+    }
+    if (targetTabKey == ConceptTabKey.todo) {
+      if (moving.isEmpty) return;
+      final selected = orderedReferenceIds.toSet();
+      final existing = todos.values
+          .where((todo) => todo.conceptId == conceptId)
+          .toList()
+        ..sort((a, b) => a.order.compareTo(b.order));
+      final retained = existing
+          .where((todo) => !selected.contains(todo.referenceId))
+          .toList();
+      final byReferenceId = <String, ConceptTodo>{
+        for (final todo in existing) todo.referenceId: todo,
+      };
+      final ordered = <ConceptTodo>[
+        ...retained,
+        for (final reference in moving)
+          byReferenceId[reference.id] ??
+              ConceptTodo(
+                id: const Uuid().v4(),
+                conceptId: conceptId,
+                referenceId: reference.id,
+                order: 0,
+              ),
+      ];
+      await todos.putAll(<String, ConceptTodo>{
+        for (var index = 0; index < ordered.length; index++)
+          ordered[index].id: ordered[index].copyWith(order: index),
+      });
+      return;
+    }
+
+    final targetTabId = _requireNamedTabKey(conceptId, targetTabKey);
+    if (moving.isEmpty) return;
+    final movingIds = orderedReferenceIds.toSet();
+    final sourceTabIds = moving
+        .expand((reference) => reference.namedTabOrders.keys)
+        .where((tabId) => tabId != targetTabId)
+        .toSet();
+    final target = references.values
+        .where((reference) =>
+            reference.conceptId == conceptId &&
+            reference.belongsToNamedTab(targetTabId) &&
+            !movingIds.contains(reference.id))
+        .toList()
+      ..sort((a, b) =>
+          a.namedTabOrder(targetTabId).compareTo(b.namedTabOrder(targetTabId)));
+    final staged = <String, ConceptReference>{};
+    final nextTarget = <ConceptReference>[...target, ...moving];
+    for (var index = 0; index < nextTarget.length; index++) {
+      final reference = nextTarget[index];
+      staged[reference.id] = reference.copyWith(
+        tabId: targetTabId,
+        tabOrder: index,
+        namedTabOrders: <String, int>{targetTabId: index},
+      );
+    }
+    for (final sourceTabId in sourceTabIds) {
+      final retained = references.values
+          .where((reference) =>
+              reference.conceptId == conceptId &&
+              reference.belongsToNamedTab(sourceTabId) &&
+              !movingIds.contains(reference.id))
+          .toList()
+        ..sort((a, b) => a
+            .namedTabOrder(sourceTabId)
+            .compareTo(b.namedTabOrder(sourceTabId)));
+      for (var index = 0; index < retained.length; index++) {
+        staged[retained[index].id] = retained[index].copyWith(
+          namedTabOrders: <String, int>{
+            ...retained[index].namedTabOrders,
+            sourceTabId: index,
+          },
+        );
+      }
+    }
+    await references.putAll(staged);
+  }
+
+  @override
   Future<void> updateReference(ConceptReference reference) async {
     final old = _requireReference(reference.id);
     if (old.conceptId != reference.conceptId ||
@@ -263,12 +551,13 @@ class HiveConceptRepository
 
   @override
   Future<void> removeReference(String referenceId) async {
-    _requireReference(referenceId);
+    final reference = _requireReference(referenceId);
     final instanceIds = instances.values
         .where((instance) => instance.referenceId == referenceId)
         .map((instance) => instance.id)
         .toList();
     await Future.wait(<Future<void>>[
+      _removePhotoFromEmbeddedCanvases(reference.conceptId, reference.photoId),
       references.delete(referenceId),
       for (final todo in todos.values
           .where((todo) => todo.referenceId == referenceId)
@@ -276,16 +565,82 @@ class HiveConceptRepository
         todos.delete(todo.id),
       for (final instanceId in instanceIds) instances.delete(instanceId),
     ]);
+    await _normalizeAll(reference.conceptId);
+    await _normalizeNamedTab(reference.conceptId, reference.tabId);
+    await _normalizeTodos(reference.conceptId);
   }
+
+  Future<void> _removePhotoFromEmbeddedCanvases(
+    String conceptId,
+    String photoId,
+  ) async {
+    final concept = _requireConcept(conceptId);
+    var changed = false;
+    final canvases = <String, Collage>{};
+    for (final entry in concept.canvasCollages.entries) {
+      final retained = entry.value.items
+          .where((item) => item.photoId != photoId)
+          .toList(growable: false);
+      changed |= retained.length != entry.value.items.length;
+      canvases[entry.key] = _copyCollage(entry.value, items: retained);
+    }
+    if (!changed) return;
+    await concepts.put(
+      conceptId,
+      concept.copyWith(canvasCollages: canvases, updatedAt: DateTime.now()),
+    );
+  }
+
+  Collage _copyCollage(Collage source, {required List<CollageItem> items}) =>
+      Collage(
+        id: source.id,
+        title: source.title,
+        backgroundColorValue: source.backgroundColorValue,
+        backgroundTextureId: source.backgroundTextureId,
+        backgroundTextureOpacity: source.backgroundTextureOpacity,
+        items: items,
+        dateCreated: source.dateCreated,
+        dateUpdated: DateTime.now(),
+        previewPath: source.previewPath,
+        isPrivate: source.isPrivate,
+        canvasOffsetX: source.canvasOffsetX,
+        canvasOffsetY: source.canvasOffsetY,
+        canvasScale: source.canvasScale,
+        viewZones: source.viewZones,
+        drawingStrokes: source.drawingStrokes,
+        textItems: source.textItems,
+      );
 
   @override
   Future<void> assignReferenceToTab(String referenceId, String? tabId) async {
     final reference = _requireReference(referenceId);
     _validateReferenceTab(reference.conceptId, tabId);
+    if (tabId != null &&
+        reference.namedTabOrders.length == 1 &&
+        reference.belongsToNamedTab(tabId)) {
+      return;
+    }
+    if (tabId == null && reference.namedTabOrders.isEmpty) return;
+    final destination = references.values.where((candidate) =>
+        candidate.conceptId == reference.conceptId &&
+        tabId != null &&
+        candidate.belongsToNamedTab(tabId) &&
+        candidate.id != referenceId);
+    final nextTabOrder = tabId == null || destination.isEmpty
+        ? (tabId == null ? reference.tabOrder : 0)
+        : destination
+                .map((candidate) => candidate.tabOrder)
+                .reduce((a, b) => a > b ? a : b) +
+            1;
     await references.put(
       referenceId,
-      reference.copyWith(tabId: tabId, clearTabId: tabId == null),
+      reference.copyWith(
+        tabId: tabId,
+        clearTabId: tabId == null,
+        tabOrder: nextTabOrder,
+      ),
     );
+    await _normalizeNamedTab(reference.conceptId, reference.tabId);
   }
 
   @override
@@ -388,6 +743,7 @@ class HiveConceptRepository
         photoId: photoId,
         tabId: reference.tabId,
         order: reference.order,
+        tabOrder: reference.tabOrder,
         frame: reference.frame,
         note: reference.note,
       ),
@@ -415,6 +771,7 @@ class HiveConceptRepository
         photoId: photoId,
         tabId: reference.tabId,
         order: reference.order,
+        tabOrder: reference.tabOrder,
         frame: reference.frame,
         note: reference.note,
       ),
@@ -452,9 +809,16 @@ class HiveConceptRepository
     await Future.wait(<Future<void>>[
       tabs.delete(tabId),
       for (final reference in references.values
-          .where((reference) => reference.tabId == tabId)
+          .where((reference) => reference.belongsToNamedTab(tabId))
           .toList())
-        references.put(reference.id, reference.copyWith(clearTabId: true)),
+        references.put(
+          reference.id,
+          reference.copyWith(
+            clearTabId: reference.tabId == tabId,
+            namedTabOrders: Map<String, int>.of(reference.namedTabOrders)
+              ..remove(tabId),
+          ),
+        ),
       for (final documentId in documentIds) documents.delete(documentId),
       for (final instance in instances.values
           .where((instance) => documentIds.contains(instance.documentId))
@@ -682,11 +1046,193 @@ class HiveConceptRepository
       });
 
   @override
+  Future<List<MemoTemplate>> getMemoTemplates() async =>
+      memoTemplates.values.toList();
+
+  @override
+  Future<void> saveMemoTemplate(MemoTemplate template) async {
+    final normalized = MemoTemplate(
+        id: template.id,
+        title: template.title.trim(),
+        body: _cleanMemo(template.body),
+        createdAt: template.createdAt,
+        updatedAt: template.updatedAt);
+    final oldAssetIds = await _withMemoMutationLock(() async {
+      _validateMemoAssets(normalized.body);
+      final previous = memoTemplates.get(template.id);
+      await memoTemplates.put(template.id, normalized);
+      return previous == null
+          ? <String>{}
+          : _memoAssetIds(previous.body)
+              .difference(_memoAssetIds(normalized.body));
+    });
+    await _cleanupMemoAssetsAfterCommit(oldAssetIds);
+  }
+
+  @override
+  Future<void> deleteMemoTemplate(String templateId) async {
+    final oldAssetIds = await _withMemoMutationLock(() async {
+      final old = memoTemplates.get(templateId);
+      if (old == null) return <String>{};
+      await memoTemplates.delete(templateId);
+      return _memoAssetIds(old.body);
+    });
+    await _cleanupMemoAssetsAfterCommit(oldAssetIds);
+  }
+
+  @override
+  Future<ShootMemo> getConceptMemo(String conceptId) async {
+    _requireConcept(conceptId);
+    return memo.get(_conceptMemoKey(conceptId)) ?? ShootMemo(blocks: const []);
+  }
+
+  @override
+  Stream<ShootMemo> watchConceptMemo(String conceptId) {
+    _requireConcept(conceptId);
+    final key = _conceptMemoKey(conceptId);
+    late StreamController<ShootMemo> controller;
+    StreamSubscription<BoxEvent>? changes;
+    final pending = <ShootMemo>[];
+    var initialDelivered = false;
+    String? lastFingerprint;
+    void emitIfChanged(ShootMemo value) {
+      final fingerprint = _memoFingerprint(value);
+      if (fingerprint == lastFingerprint || controller.isClosed) return;
+      lastFingerprint = fingerprint;
+      controller.add(value);
+    }
+
+    controller = StreamController<ShootMemo>(
+      onListen: () async {
+        changes = memo.watch(key: key).listen((event) {
+          final value =
+              event.value as ShootMemo? ?? ShootMemo(blocks: const []);
+          if (initialDelivered) {
+            emitIfChanged(value);
+          } else {
+            pending.add(value);
+          }
+        }, onError: controller.addError);
+        emitIfChanged(await getConceptMemo(conceptId));
+        initialDelivered = true;
+        for (final value in pending) {
+          emitIfChanged(value);
+        }
+        pending.clear();
+      },
+      onCancel: () => changes?.cancel(),
+    );
+    return controller.stream;
+  }
+
+  @override
+  Future<void> saveConceptMemo(String conceptId, ShootMemo value) async {
+    _requireConcept(conceptId);
+    final next = _cleanMemo(value);
+    final key = _conceptMemoKey(conceptId);
+    final oldAssetIds = await _withMemoMutationLock(() async {
+      _requireConcept(conceptId);
+      _validateMemoAssets(next);
+      final old = memo.get(key) ?? ShootMemo(blocks: const []);
+      await memo.put(key, next);
+      return _memoAssetIds(old).difference(_memoAssetIds(next));
+    });
+    await _cleanupMemoAssetsAfterCommit(oldAssetIds);
+  }
+
+  @override
+  Future<void> insertMemoTemplates(
+      String conceptId, List<String> templateIds) async {
+    _requireConcept(conceptId);
+    final blocks = (await getConceptMemo(conceptId)).blocks.toList();
+    for (final id in templateIds) {
+      final template = memoTemplates.get(id);
+      if (template == null) throw StateError('Unknown memo template');
+      blocks.add(ShootMemoBlock.paragraph(
+          id: const Uuid().v4(), text: template.title.trim(), bold: true));
+      for (final block in template.body.blocks) {
+        if (block.type != ShootMemoBlockType.image &&
+            block.text.trim().isEmpty) {
+          continue;
+        }
+        blocks.add(_copyMemoBlock(block, const Uuid().v4()));
+      }
+    }
+    await saveConceptMemo(conceptId, ShootMemo(blocks: blocks));
+  }
+
+  @override
+  Future<List<ChecklistTemplate>> getChecklistTemplates() async =>
+      checklistTemplates.values.toList();
+
+  @override
+  Future<void> saveChecklistTemplate(ChecklistTemplate template) async =>
+      checklistTemplates.put(
+          template.id,
+          ChecklistTemplate(
+              id: template.id,
+              text: template.text.trim(),
+              createdAt: template.createdAt,
+              updatedAt: template.updatedAt));
+
+  @override
+  Future<void> deleteChecklistTemplate(String templateId) =>
+      checklistTemplates.delete(templateId);
+
+  @override
+  Future<List<ConceptChecklistItem>> getConceptChecklist(
+      String conceptId) async {
+    _requireConcept(conceptId);
+    final result = checklistItems.values
+        .where((item) => item.conceptId == conceptId)
+        .toList()
+      ..sort((a, b) => a.order.compareTo(b.order));
+    return result;
+  }
+
+  @override
+  Future<void> saveConceptChecklistItem(ConceptChecklistItem item) async {
+    _requireConcept(item.conceptId);
+    final previous = checklistItems.get(item.id);
+    if (previous != null && previous.conceptId != item.conceptId) {
+      throw ArgumentError('Checklist item cannot change Concept');
+    }
+    await checklistItems.put(item.id, item);
+  }
+
+  @override
+  Future<void> deleteConceptChecklistItem(String itemId) =>
+      checklistItems.delete(itemId);
+
+  @override
+  Future<void> insertChecklistTemplates(
+      String conceptId, List<String> templateIds) async {
+    _requireConcept(conceptId);
+    final existing = await getConceptChecklist(conceptId);
+    final unique = <String>{};
+    var order = existing.length;
+    for (final id in templateIds) {
+      if (!unique.add(id)) continue;
+      final template = checklistTemplates.get(id);
+      if (template == null) throw StateError('Unknown checklist template');
+      await saveConceptChecklistItem(ConceptChecklistItem(
+          id: const Uuid().v4(),
+          conceptId: conceptId,
+          text: template.text.trim(),
+          order: order++));
+    }
+  }
+
+  @override
   Future<void> saveManagedMediaAsset(ManagedMediaAsset asset) async {
     if (asset.owner == ManagedMediaOwner.conceptCover) {
       _requireConcept(asset.ownerId);
+    } else if (asset.ownerId.startsWith('concept_')) {
+      _requireScopedMemoOwnerId(asset.ownerId, 'concept_');
+    } else if (asset.ownerId.startsWith('template_')) {
+      _requireScopedMemoOwnerId(asset.ownerId, 'template_');
     } else if (asset.ownerId != ManagedMediaAsset.globalShootMemoOwnerId) {
-      throw ArgumentError('Shoot memo assets must use the global owner ID');
+      throw ArgumentError('Unsupported Shoot memo asset owner ID');
     }
     final old = assets.get(asset.id);
     if (old != null &&
@@ -711,9 +1257,9 @@ class HiveConceptRepository
     final asset = assets.get(assetId);
     if (asset == null) return;
     if (asset.owner == ManagedMediaOwner.shootMemo &&
-        _memoAssetIds(await getShootMemo()).contains(assetId)) {
+        _isManagedAssetReferenced(assetId)) {
       throw StateError(
-          'Cannot delete a managed asset referenced by Shoot memo');
+          'Cannot delete a managed asset referenced by memo content');
     }
     await beforeManagedMediaDeletion?.call(asset);
     await assets.delete(assetId);
@@ -757,8 +1303,12 @@ class HiveConceptRepository
           candidate.cover.sourceId == assetId,
     );
     if (usedByCover) return true;
-    return _memoAssetIds(memo.get(_memoKey) ?? ShootMemo(blocks: const []))
-        .contains(assetId);
+    final referencedByMemo = <ShootMemo>[
+      memo.get(_memoKey) ?? ShootMemo(blocks: const []),
+      ...memo.values,
+      ...memoTemplates.values.map((template) => template.body),
+    ].any((value) => _memoAssetIds(value).contains(assetId));
+    return referencedByMemo;
   }
 
   Concept _requireConcept(String id) {
@@ -781,6 +1331,88 @@ class HiveConceptRepository
     }
   }
 
+  String _requireNamedTabKey(String conceptId, String tabKey) {
+    if (!tabKey.startsWith('tab:') || tabKey.length == 4) {
+      throw ArgumentError.value(tabKey, 'tabKey', 'Unknown Concept tab key');
+    }
+    final tabId = tabKey.substring(4);
+    _validateReferenceTab(conceptId, tabId);
+    return tabId;
+  }
+
+  void _validateCompleteReferenceOrder(
+    List<ConceptReference> current,
+    List<String> orderedReferenceIds,
+  ) {
+    final expected = current.map((reference) => reference.id).toSet();
+    final supplied = orderedReferenceIds.toSet();
+    if (supplied.length != orderedReferenceIds.length ||
+        supplied.length != expected.length ||
+        !supplied.containsAll(expected)) {
+      throw ArgumentError(
+        'orderedReferenceIds must be a complete duplicate-free tab order',
+      );
+    }
+  }
+
+  List<ConceptReference> _requireTransferReferences(
+    String conceptId,
+    List<String> orderedReferenceIds,
+  ) {
+    _requireConcept(conceptId);
+    if (orderedReferenceIds.toSet().length != orderedReferenceIds.length) {
+      throw ArgumentError('Transfer reference IDs must be unique');
+    }
+    return <ConceptReference>[
+      for (final id in orderedReferenceIds)
+        _requireReference(id).conceptId == conceptId
+            ? _requireReference(id)
+            : throw ArgumentError('Transferred reference belongs elsewhere'),
+    ];
+  }
+
+  Future<void> _normalizeNamedTab(String conceptId, String? tabId) async {
+    if (tabId == null) return;
+    final values = references.values
+        .where((reference) =>
+            reference.conceptId == conceptId &&
+            reference.belongsToNamedTab(tabId))
+        .toList()
+      ..sort(
+          (a, b) => a.namedTabOrder(tabId).compareTo(b.namedTabOrder(tabId)));
+    await references.putAll(<String, ConceptReference>{
+      for (var index = 0; index < values.length; index++)
+        values[index].id: values[index].copyWith(
+          namedTabOrders: <String, int>{
+            ...values[index].namedTabOrders,
+            tabId: index,
+          },
+        ),
+    });
+  }
+
+  Future<void> _normalizeAll(String conceptId) async {
+    final values = references.values
+        .where((reference) => reference.conceptId == conceptId)
+        .toList()
+      ..sort((a, b) => a.order.compareTo(b.order));
+    await references.putAll(<String, ConceptReference>{
+      for (var index = 0; index < values.length; index++)
+        values[index].id: values[index].copyWith(order: index),
+    });
+  }
+
+  Future<void> _normalizeTodos(String conceptId) async {
+    final values = todos.values
+        .where((todo) => todo.conceptId == conceptId)
+        .toList()
+      ..sort((a, b) => a.order.compareTo(b.order));
+    await todos.putAll(<String, ConceptTodo>{
+      for (var index = 0; index < values.length; index++)
+        values[index].id: values[index].copyWith(order: index),
+    });
+  }
+
   void _validateCanvasTabKey(String conceptId, String tabKey) {
     if (ConceptTabKey.isSystem(tabKey)) return;
     _validateReferenceTab(conceptId, tabKey.substring(4));
@@ -801,7 +1433,7 @@ class HiveConceptRepository
       if (!hasTodo) throw ArgumentError('To-do canvas needs a To-do reference');
       return;
     }
-    if (reference.tabId != document.tabKey.substring(4)) {
+    if (!reference.belongsToNamedTab(document.tabKey.substring(4))) {
       throw ArgumentError('Named-tab canvas source must belong to that tab');
     }
   }
@@ -841,6 +1473,43 @@ class HiveConceptRepository
       .map((source) => source.sourceId)
       .toSet();
 
+  ShootMemo _cleanMemo(ShootMemo value) => ShootMemo(
+      blocks: value.blocks.where((block) =>
+          block.type == ShootMemoBlockType.image ||
+          block.text.trim().isNotEmpty));
+
+  void _validateMemoAssets(ShootMemo value) {
+    for (final assetId in _memoAssetIds(value)) {
+      final asset = assets.get(assetId);
+      if (asset == null || asset.owner != ManagedMediaOwner.shootMemo) {
+        throw ArgumentError(
+            'Memo image must reference an available memo asset');
+      }
+    }
+  }
+
+  String _requireScopedMemoOwnerId(String value, String prefix) {
+    final id = value.substring(prefix.length).trim();
+    if (id.isEmpty || id.contains('/') || id.contains('\\')) {
+      throw ArgumentError.value(value, 'ownerId', 'Invalid scoped memo owner');
+    }
+    return id;
+  }
+
+  Future<void> _cleanupMemoAssetsAfterCommit(Set<String> assetIds) async {
+    await Future.wait<void>(assetIds.map(_scheduleAndTryMemoAssetCleanup));
+  }
+
+  ShootMemoBlock _copyMemoBlock(ShootMemoBlock block, String id) {
+    if (block.type == ShootMemoBlockType.image) {
+      return ShootMemoBlock.image(id: id, imageSource: block.imageSource!);
+    }
+    if (block.type == ShootMemoBlockType.list) {
+      return ShootMemoBlock.list(id: id, text: block.text, bold: block.bold);
+    }
+    return ShootMemoBlock.paragraph(id: id, text: block.text, bold: block.bold);
+  }
+
   Future<void> _scheduleAndTryMemoAssetCleanup(String assetId) async {
     try {
       await lifecycle.put(
@@ -875,7 +1544,7 @@ class HiveConceptRepository
   /// (and keeps the asset), or waits until deletion is complete.
   Future<bool> _deleteMemoAssetIfStillUnreferenced(String assetId) =>
       _withMemoMutationLock(() async {
-        if (_memoAssetIds(await getShootMemo()).contains(assetId)) {
+        if (_isManagedAssetReferenced(assetId)) {
           return false;
         }
         await deleteManagedMediaAsset(assetId);

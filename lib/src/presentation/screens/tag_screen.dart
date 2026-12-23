@@ -109,6 +109,7 @@ class _TagScreenState extends State<TagScreen> {
                       Navigator.pushNamed(context, '/all_photos'),
                   onCollages: () =>
                       Navigator.pushNamed(context, '/my_collages'),
+                  onConcepts: () => Navigator.pushNamed(context, '/concepts'),
                   onTags: () => Navigator.pushNamed(context, '/all_tags'),
                 )
               : const SizedBox.shrink(),
@@ -186,6 +187,8 @@ class _TagScreenState extends State<TagScreen> {
                           Navigator.pushNamed(context, '/all_photos'),
                       onCollages: () =>
                           Navigator.pushNamed(context, '/my_collages'),
+                      onConcepts: () =>
+                          Navigator.pushNamed(context, '/concepts'),
                       onTags: () => Navigator.pushNamed(context, '/all_tags'),
                       onSettings: _openSettings,
                       title: title,

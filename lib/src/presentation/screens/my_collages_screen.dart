@@ -159,6 +159,7 @@ class _MyCollagesScreenState extends State<MyCollagesScreen> {
       ),
       onAllPhotos: () => Navigator.pushNamed(context, '/all_photos'),
       onCollages: () {},
+      onConcepts: () => Navigator.pushNamed(context, '/concepts'),
       onTags: () => Navigator.pushNamed(context, '/all_tags'),
       onSettings: _openSettings,
       title: 'Collages',
@@ -208,6 +209,7 @@ class _MyCollagesScreenState extends State<MyCollagesScreen> {
                   onAllPhotos: () =>
                       Navigator.pushNamed(context, '/all_photos'),
                   onCollages: () {},
+                  onConcepts: () => Navigator.pushNamed(context, '/concepts'),
                   onTags: () => Navigator.pushNamed(context, '/all_tags'),
                 )
               : const SizedBox.shrink(),

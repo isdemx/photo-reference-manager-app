@@ -116,6 +116,7 @@ class MacosTopBar extends StatelessWidget implements PreferredSizeWidget {
                   child: Row(
                     children: [
                       _TopBarIcon(
+                        key: const Key('macos-toggle-sidebar'),
                         icon: Iconsax.sidebar_left,
                         onTap: onToggleSidebar,
                       ),
@@ -149,51 +150,75 @@ class MacosTopBar extends StatelessWidget implements PreferredSizeWidget {
                     ],
                   ),
                 ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(title, style: MacosTypography.title(context)),
-                    if (!kReleaseMode) ...[
-                      const SizedBox(width: 6),
-                      const _BuildBadge(),
-                    ],
-                    if (centerActions != null) ...[
-                      const SizedBox(width: 8),
-                      centerActions!,
-                    ],
-                  ],
+                Expanded(
+                  child: Center(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(title, style: MacosTypography.title(context)),
+                          if (!kReleaseMode) ...[
+                            const SizedBox(width: 6),
+                            const _BuildBadge(),
+                          ],
+                          if (centerActions != null) ...[
+                            const SizedBox(width: 8),
+                            centerActions!,
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
                 Expanded(
-                  child: Row(
+                  child: Stack(
+                    alignment: Alignment.centerRight,
                     children: [
-                      const Expanded(
+                      const Positioned.fill(
                         child: DragToMoveArea(child: SizedBox.expand()),
                       ),
-                      const SizedBox(width: 8),
-                      _TopBarIcon(icon: Iconsax.add, onTap: onUpload),
-                      const SizedBox(width: 8),
-                      _TopBarIcon(
-                        icon: Iconsax.gallery,
-                        onTap: onAllPhotos,
-                      ),
-                      const SizedBox(width: 8),
-                      _TopBarIcon(icon: Iconsax.grid_3, onTap: onCollages),
-                      if (onConcepts != null) ...[
-                        const SizedBox(width: 8),
-                        _TopBarIcon(
-                          key: const Key('macos-concepts-action'),
-                          icon: Iconsax.lamp_on,
-                          onTap: onConcepts!,
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _TopBarIcon(icon: Iconsax.add, onTap: onUpload),
+                              const SizedBox(width: 4),
+                              _TopBarIcon(
+                                icon: Iconsax.gallery,
+                                onTap: onAllPhotos,
+                              ),
+                              const SizedBox(width: 4),
+                              _TopBarIcon(
+                                icon: Iconsax.grid_3,
+                                onTap: onCollages,
+                              ),
+                              if (onConcepts != null) ...[
+                                const SizedBox(width: 4),
+                                _TopBarIcon(
+                                  key: const Key('macos-concepts-action'),
+                                  icon: Iconsax.lamp_on,
+                                  onTap: onConcepts!,
+                                ),
+                              ],
+                              const SizedBox(width: 4),
+                              _TopBarIcon(icon: Iconsax.tag_2, onTap: onTags),
+                              const SizedBox(width: 4),
+                              _TopBarIcon(
+                                icon: Iconsax.setting_2,
+                                onTap: onSettings,
+                              ),
+                              if (rightAfterSettings != null) ...[
+                                const SizedBox(width: 4),
+                                rightAfterSettings!,
+                              ],
+                            ],
+                          ),
                         ),
-                      ],
-                      const SizedBox(width: 8),
-                      _TopBarIcon(icon: Iconsax.tag_2, onTap: onTags),
-                      const SizedBox(width: 8),
-                      _TopBarIcon(icon: Iconsax.setting_2, onTap: onSettings),
-                      if (rightAfterSettings != null) ...[
-                        const SizedBox(width: 8),
-                        rightAfterSettings!,
-                      ],
+                      ),
                     ],
                   ),
                 ),
@@ -458,7 +483,14 @@ class _SidebarItem extends StatelessWidget {
           children: [
             Icon(icon, size: 16, color: MacosPalette.text(context)),
             const SizedBox(width: 10),
-            Text(label, style: MacosTypography.caption(context)),
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: MacosTypography.caption(context),
+              ),
+            ),
           ],
         ),
       ),

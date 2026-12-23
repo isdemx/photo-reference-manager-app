@@ -2,8 +2,9 @@
 // Один большой файл. Потом разнесёшь по папкам:
 // helpers/*, services/*, controller/*, widget/*
 
-import 'dart:io';
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -11,6 +12,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:ffmpeg_kit_flutter_new/ffprobe_kit.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_colorpicker/flutter_colorpicker.dart';
 import 'package:iconsax/iconsax.dart';
@@ -27,6 +29,7 @@ import 'package:photographers_reference_app/src/domain/entities/collage.dart';
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 
 import 'package:photographers_reference_app/src/presentation/bloc/collage_bloc.dart';
+import 'package:photographers_reference_app/src/presentation/drag/concept_reference_drag_payload.dart';
 import 'package:photographers_reference_app/src/presentation/helpers/collage_preview_helper.dart';
 import 'package:photographers_reference_app/src/presentation/helpers/collage_save_helper.dart';
 import 'package:photographers_reference_app/src/presentation/screens/upload_screen.dart';
@@ -34,6 +37,7 @@ import 'package:photographers_reference_app/src/presentation/theme/app_theme.dar
 import 'package:photographers_reference_app/src/presentation/widgets/collage_controls_ios.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/collage_controls_macos.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/collage_controls_shared.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/collage_canvas_context_menu.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/collage_drawing_painter.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/collage_drawing_toolbar.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/collage_text_toolbar.dart';
@@ -55,6 +59,47 @@ import 'package:photographers_reference_app/src/utils/edit_combined_color_filter
 import 'package:photographers_reference_app/src/utils/longpress_vibrating.dart';
 import 'package:photographers_reference_app/src/utils/photo_path_helper.dart';
 import 'package:photographers_reference_app/src/utils/platform_utils.dart';
+
+class _BackgroundTextureOption {
+  const _BackgroundTextureOption(this.id, this.label, this.assetPath);
+
+  final String id;
+  final String label;
+  final String assetPath;
+}
+
+const List<_BackgroundTextureOption> _backgroundTextureOptions = [
+  _BackgroundTextureOption(
+    'sandpaper',
+    'Sandpaper',
+    'assets/textures/sandpaper.png',
+  ),
+  _BackgroundTextureOption(
+    'film_grain',
+    'Film grain',
+    'assets/textures/film_grain.png',
+  ),
+  _BackgroundTextureOption(
+    'paper_fiber',
+    'Paper',
+    'assets/textures/paper_fiber.png',
+  ),
+  _BackgroundTextureOption(
+    'concrete_dust',
+    'Concrete',
+    'assets/textures/concrete_dust.png',
+  ),
+  _BackgroundTextureOption(
+    'brushed_graphite',
+    'Graphite',
+    'assets/textures/brushed_graphite.png',
+  ),
+  _BackgroundTextureOption(
+    'linen',
+    'Linen',
+    'assets/textures/linen.png',
+  ),
+];
 
 ////////////////////////////////////////////////////////////////
 /// SECTION: Models (State)
@@ -161,6 +206,22 @@ class VideoUi {
   VideoPlayerController? controller;
   bool controllerOwnedBySurface;
 
+  /// Последняя запрошенная позиция нужна, чтобы быстрые последовательные seek
+  /// считались от предыдущего шага, а не от устаревшей позиции плеера.
+  Duration? pendingSeekPosition;
+
+  /// Очередь seek-операций. Платформенные video backends выполняют seek
+  /// асинхронно, поэтому параллельные запросы могут закончиться не по порядку.
+  Future<void> seekTail = Future<void>.value();
+
+  final VideoSeekRequestCoalescer seekCoalescer = VideoSeekRequestCoalescer();
+
+  /// A per-video estimate obtained asynchronously from FFprobe. It is an
+  /// estimate because seeking is timestamp-based and a variable-frame-rate
+  /// stream has no single exact frame duration.
+  Duration approximateFrameStep = CollageController.approximateFrameStep;
+  bool frameStepProbeStarted = false;
+
   VideoUi({
     this.startFrac = 0.0,
     this.endFrac = 1.0,
@@ -187,11 +248,66 @@ class VideoUi {
   }
 }
 
+/// Runs at most one seek at a time and keeps only the newest target while a
+/// slow platform player is seeking. This bounds work while a key is held.
+@visibleForTesting
+class VideoSeekRequestCoalescer {
+  bool _running = false;
+  Duration? _latestTarget;
+
+  bool get isRunning => _running;
+
+  Future<void> request({
+    required Duration target,
+    required Future<void> Function(Duration target) seek,
+  }) async {
+    _latestTarget = target;
+    if (_running) return;
+
+    _running = true;
+    try {
+      while (_latestTarget != null) {
+        final next = _latestTarget!;
+        _latestTarget = null;
+        await seek(next);
+      }
+    } finally {
+      _running = false;
+    }
+  }
+
+  void cancelPending() => _latestTarget = null;
+}
+
 ////////////////////////////////////////////////////////////////
 /// SECTION: Helpers
 ////////////////////////////////////////////////////////////////
 
 /// A) Video time helpers (у тебя уже было; оставляю тут)
+///
+/// Parses an FFprobe frame-rate value such as `24000/1001`. Invalid and
+/// implausible values intentionally return null so callers retain the fallback.
+@visibleForTesting
+Duration? approximateFrameStepFromRate(String? rate) {
+  if (rate == null) return null;
+  final parts = rate.trim().split('/');
+  if (parts.length != 2) return null;
+  final numerator = double.tryParse(parts[0]);
+  final denominator = double.tryParse(parts[1]);
+  if (numerator == null || denominator == null || denominator == 0) {
+    return null;
+  }
+  final framesPerSecond = numerator / denominator;
+  if (!framesPerSecond.isFinite ||
+      framesPerSecond < 1 ||
+      framesPerSecond > 240) {
+    return null;
+  }
+  final microseconds =
+      (Duration.microsecondsPerSecond / framesPerSecond).round();
+  return microseconds > 0 ? Duration(microseconds: microseconds) : null;
+}
+
 Duration fracToTime(Duration total, double f) {
   if (total == Duration.zero) return Duration.zero;
   final ms = (total.inMilliseconds * f.clamp(0.0, 1.0)).round();
@@ -260,10 +376,13 @@ class _PhotoScaleGestureRecognizer extends ScaleGestureRecognizer {
   _PhotoScaleGestureRecognizer({super.debugOwner})
       : super(supportedDevices: _photoTransformGestureDevices);
 
+  bool allowPointerPanZoom = false;
+
   // Flutter's ScaleGestureRecognizer accepts PointerPanZoom events regardless
   // of supportedDevices, so reject them explicitly before the gesture starts.
   @override
-  bool isPointerPanZoomAllowed(PointerPanZoomStartEvent event) => false;
+  bool isPointerPanZoomAllowed(PointerPanZoomStartEvent event) =>
+      allowPointerPanZoom;
 }
 
 class PhotoTransformGestureDetector extends StatelessWidget {
@@ -274,6 +393,7 @@ class PhotoTransformGestureDetector extends StatelessWidget {
     this.onScaleStart,
     this.onScaleUpdate,
     this.onScaleEnd,
+    this.allowPointerPanZoom = false,
   });
 
   final Widget child;
@@ -281,6 +401,7 @@ class PhotoTransformGestureDetector extends StatelessWidget {
   final GestureScaleStartCallback? onScaleStart;
   final GestureScaleUpdateCallback? onScaleUpdate;
   final GestureScaleEndCallback? onScaleEnd;
+  final bool allowPointerPanZoom;
 
   @override
   Widget build(BuildContext context) {
@@ -292,6 +413,7 @@ class PhotoTransformGestureDetector extends StatelessWidget {
           () => _PhotoScaleGestureRecognizer(debugOwner: this),
           (recognizer) {
             recognizer
+              ..allowPointerPanZoom = allowPointerPanZoom
               ..onStart = onScaleStart
               ..onUpdate = onScaleUpdate
               ..onEnd = onScaleEnd
@@ -322,17 +444,14 @@ class TransformMath {
   static Matrix4 trackpadCanvasPan({
     required Matrix4 current,
     required Offset panDelta,
-    required double gestureScale,
     required bool itemGestureActive,
   }) {
     if (itemGestureActive || panDelta == Offset.zero) {
       return current;
     }
 
-    // Pointer pan deltas are expressed in viewport (screen) coordinates.
-    // Ignore the trackpad's scale component: canvas scale is slider-owned.
-    // Pre-multiply the canvas matrix so the translation is applied in that
-    // same coordinate system instead of being scaled by the canvas transform.
+    // Two-finger translation belongs to the Canvas. Pinch is handled by the
+    // photo below the pointer and never changes the Canvas transform.
     return Matrix4.translationValues(panDelta.dx, panDelta.dy, 0)
       ..multiply(current);
   }
@@ -379,6 +498,43 @@ class TransformMath {
 
     return zoom * current;
   }
+}
+
+/// Shared logarithmic mapping used by the Canvas zoom slider.
+class CollageZoomMath {
+  const CollageZoomMath._();
+
+  static double scaleForSlider({
+    required double position,
+    required double minScale,
+    required double maxScale,
+  }) {
+    final logMin = math.log(minScale);
+    final logMax = math.log(maxScale);
+    final clamped = position.clamp(0.0, 1.0);
+    return math.exp(logMin + (logMax - logMin) * clamped);
+  }
+
+  static double sliderForScale({
+    required double scale,
+    required double minScale,
+    required double maxScale,
+  }) {
+    final clamped = scale.clamp(minScale, maxScale);
+    final logMin = math.log(minScale);
+    final logMax = math.log(maxScale);
+    return (math.log(clamped) - logMin) / (logMax - logMin);
+  }
+}
+
+/// Prevents framework rebuilds during embedded Canvas reconstruction from
+/// being mistaken for user changes.
+class EmbeddedCollageAutosaveGate {
+  bool _hydrated = false;
+
+  bool get canSave => _hydrated;
+
+  void markHydrated() => _hydrated = true;
 }
 
 class PhotoGestureTransform {
@@ -471,6 +627,8 @@ class CollagePersistService {
     required Collage? existing,
     required String titleForNew,
     required int backgroundColorValue,
+    required String? backgroundTextureId,
+    required double backgroundTextureOpacity,
     required List<CollagePhotoState> items,
     required Map<String, VideoUi> videoStates,
     required bool isPrivate,
@@ -489,6 +647,7 @@ class CollagePersistService {
       final isVideo = it.photo.mediaType == 'video';
       return CollageItem(
         fileName: it.photo.fileName,
+        photoId: it.photo.id,
         offsetX: it.offset.dx,
         offsetY: it.offset.dy,
         scale: it.scale,
@@ -544,6 +703,8 @@ class CollagePersistService {
         id: collageId,
         title: titleForNew.trim(),
         backgroundColorValue: backgroundColorValue,
+        backgroundTextureId: backgroundTextureId,
+        backgroundTextureOpacity: backgroundTextureOpacity,
         items: itemsList,
         dateCreated: now,
         dateUpdated: now,
@@ -574,6 +735,8 @@ class CollagePersistService {
         id: existing.id,
         title: existing.title,
         backgroundColorValue: backgroundColorValue,
+        backgroundTextureId: backgroundTextureId,
+        backgroundTextureOpacity: backgroundTextureOpacity,
         items: itemsList,
         dateCreated: existing.dateCreated,
         dateUpdated: now,
@@ -602,6 +765,9 @@ class CollageController {
   final Map<String, VideoUi> videoStates;
 
   int maxZIndex;
+
+  static const Duration approximateFrameStep = Duration(milliseconds: 42);
+  String? _approximateFrameVideoId;
 
   CollageController({
     required this.items,
@@ -693,59 +859,166 @@ class CollageController {
     ensureVideoStateFor(state);
   }
 
-  Future<void> seekActiveVideoBySeconds({
+  /// Enables approximate frame stepping for the currently active video.
+  /// This deliberately advances by time, not decoded frames: video backends
+  /// may repeat or skip frames when seeking.
+  Future<bool> enableApproximateFrameStepping(int? activeItemIndex) async {
+    final entry = _activeVideoEntry(activeItemIndex);
+    if (entry == null) return false;
+
+    final ui = entry.ui;
+    final controller = ui.controller;
+    if (controller == null || !controller.value.isInitialized) return false;
+
+    try {
+      await controller.pause();
+    } catch (_) {
+      return false;
+    }
+    _approximateFrameVideoId = entry.item.id;
+    return true;
+  }
+
+  /// Starts a background FFprobe query without delaying playback controls.
+  /// `avg_frame_rate` is the least surprising time-based estimate for both
+  /// constant-rate video and VFR video; it is not a promise of decoded-frame
+  /// precision. If probing fails or gives unusable metadata, the 42 ms fallback
+  /// remains in effect.
+  Future<void> loadApproximateFrameStep({
     required int? activeItemIndex,
-    required int deltaSeconds,
+    required String filePath,
   }) async {
-    if (activeItemIndex == null) return;
-    if (activeItemIndex < 0 || activeItemIndex >= items.length) return;
+    final entry = _activeVideoEntry(activeItemIndex);
+    if (entry == null || entry.ui.frameStepProbeStarted) return;
+    entry.ui.frameStepProbeStarted = true;
 
-    final item = items[activeItemIndex];
-    if (item.photo.mediaType != 'video') return;
+    try {
+      await FFprobeKit.getMediaInformationAsync(filePath, (session) {
+        // The selection may change while FFprobe runs. Keep the result for the
+        // same VideoUi instance, but never write into a replacement state.
+        if (videoStates[entry.item.id] != entry.ui) return;
+        for (final stream
+            in session.getMediaInformation()?.getStreams() ?? const []) {
+          if (stream.getType() != 'video') continue;
+          final step = approximateFrameStepFromRate(
+                stream.getAverageFrameRate(),
+              ) ??
+              approximateFrameStepFromRate(stream.getRealFrameRate());
+          if (step != null) entry.ui.approximateFrameStep = step;
+          break;
+        }
+      });
+    } catch (_) {
+      // FFprobe is optional for frame stepping; keep the fallback.
+    }
+  }
 
-    final ui = videoStates[item.id];
-    final c = ui?.controller;
-    if (ui == null || c == null || !c.value.isInitialized) return;
+  bool isApproximateFrameSteppingFor(int? activeItemIndex) {
+    if (activeItemIndex == null ||
+        activeItemIndex < 0 ||
+        activeItemIndex >= items.length) {
+      return false;
+    }
+    return _approximateFrameVideoId == items[activeItemIndex].id;
+  }
 
-    final cur = c.value.position;
-    final dur = c.value.duration;
+  void clearApproximateFrameStepping() {
+    final videoId = _approximateFrameVideoId;
+    if (videoId != null) videoStates[videoId]?.seekCoalescer.cancelPending();
+    _approximateFrameVideoId = null;
+  }
 
-    final target = cur + Duration(seconds: deltaSeconds);
+  Future<void> seekActiveVideoBy({
+    required int? activeItemIndex,
+    required Duration delta,
+  }) async {
+    final entry = _activeVideoEntry(activeItemIndex);
+    if (entry == null) return;
 
-    Duration clamped;
-    if (target < Duration.zero) {
-      clamped = Duration.zero;
-    } else if (target > dur) {
-      clamped = dur;
-    } else {
-      clamped = target;
+    // Frame stepping is intentionally bound to one video. Selecting another
+    // item must not make comma/period step a stale controller.
+    if (_approximateFrameVideoId != null &&
+        _approximateFrameVideoId != entry.item.id) {
+      clearApproximateFrameStepping();
     }
 
-    await c.seekTo(clamped);
+    final ui = entry.ui;
+    final controller = ui.controller;
+    if (controller == null || !controller.value.isInitialized) return;
 
-    ui.posFrac = (dur == Duration.zero)
-        ? 0.0
-        : (clamped.inMilliseconds / dur.inMilliseconds).clamp(0.0, 1.0);
+    final duration = controller.value.duration;
+    final base = ui.pendingSeekPosition ?? controller.value.position;
+    final target = clampVideoSeekTarget(
+      position: base,
+      duration: duration,
+      delta: delta,
+    );
+    ui.pendingSeekPosition = target;
     ui.seekRequestId++;
+
+    try {
+      await ui.seekCoalescer.request(
+        target: target,
+        seek: (nextTarget) async {
+          await controller.seekTo(nextTarget);
+          ui.posFrac = timeToFrac(duration, nextTarget);
+        },
+      );
+    } catch (_) {
+      // The controller may be disposed while an async seek is in flight.
+    } finally {
+      if (!ui.seekCoalescer.isRunning) {
+        ui.pendingSeekPosition = null;
+      }
+    }
   }
 
   Future<void> toggleActiveVideoPlayPause(int? activeItemIndex) async {
-    if (activeItemIndex == null) return;
-    if (activeItemIndex < 0 || activeItemIndex >= items.length) return;
+    final entry = _activeVideoEntry(activeItemIndex);
+    if (entry == null) return;
 
-    final item = items[activeItemIndex];
-    if (item.photo.mediaType != 'video') return;
-
-    final ui = videoStates[item.id];
-    final c = ui?.controller;
-    if (ui == null || c == null || !c.value.isInitialized) return;
+    final c = entry.ui.controller;
+    if (c == null || !c.value.isInitialized) return;
 
     if (c.value.isPlaying) {
       await c.pause();
     } else {
       await c.play();
+      clearApproximateFrameStepping();
     }
   }
+
+  _ActiveVideoEntry? _activeVideoEntry(int? activeItemIndex) {
+    if (activeItemIndex == null ||
+        activeItemIndex < 0 ||
+        activeItemIndex >= items.length) {
+      return null;
+    }
+    final item = items[activeItemIndex];
+    if (!item.isVideo) return null;
+    final ui = videoStates[item.id];
+    return ui == null ? null : _ActiveVideoEntry(item, ui);
+  }
+}
+
+class _ActiveVideoEntry {
+  const _ActiveVideoEntry(this.item, this.ui);
+
+  final CollagePhotoState item;
+  final VideoUi ui;
+}
+
+@visibleForTesting
+Duration clampVideoSeekTarget({
+  required Duration position,
+  required Duration duration,
+  required Duration delta,
+}) {
+  final target = position + delta;
+  if (target <= Duration.zero || duration <= Duration.zero) {
+    return Duration.zero;
+  }
+  return target >= duration ? duration : target;
 }
 
 ////////////////////////////////////////////////////////////////
@@ -757,6 +1030,12 @@ class PhotoCollageWidget extends StatefulWidget {
   final List<Photo> allPhotos; // Все доступные фото
   final Collage? initialCollage;
   final bool startWithSelectedPhotos;
+  final ConceptReferenceDragSession? incomingDrag;
+  final VoidCallback? onClose;
+  final bool embeddedInConcept;
+  final Future<void> Function(Collage collage)? onEmbeddedChanged;
+  final Future<List<Photo>> Function(List<Photo> photos)? onImportedPhotos;
+  final ValueChanged<bool>? onFullscreenChanged;
 
   const PhotoCollageWidget({
     super.key,
@@ -764,6 +1043,12 @@ class PhotoCollageWidget extends StatefulWidget {
     required this.allPhotos,
     this.initialCollage,
     this.startWithSelectedPhotos = false,
+    this.incomingDrag,
+    this.onClose,
+    this.embeddedInConcept = false,
+    this.onEmbeddedChanged,
+    this.onImportedPhotos,
+    this.onFullscreenChanged,
   });
 
   @override
@@ -790,7 +1075,6 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
       TransformationController();
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   bool _ignoreTransformUpdates = false;
-
   double _collageScale = 1.0;
   static const double _minCollageScale = 0.9;
   static const double _maxCollageScale = 60.0;
@@ -879,7 +1163,13 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
   bool _deleteHover = false;
   int? _draggingIndex; // индекс в _items (не в sorted!)
   String? _draggingTextItemId;
-  late final DragDropImportService _importService;
+  DragDropImportService? _importService;
+  ConceptReferenceDragSession? _listenedIncomingDrag;
+  bool _incomingDragActive = false;
+  Timer? _embeddedSaveDebounce;
+  String? _lastEmbeddedSnapshot;
+  final EmbeddedCollageAutosaveGate _embeddedAutosaveGate =
+      EmbeddedCollageAutosaveGate();
 
   // --- Modes ---
   bool _overviewMode = false;
@@ -888,6 +1178,11 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
 
   bool _isItemScaleGestureActive = false;
   Offset? _itemDragLastGlobalFocalPoint;
+  String? _trackpadPhotoGestureItemId;
+  double? _trackpadPhotoGestureStartScale;
+  Offset? _trackpadPhotoGestureStartOffset;
+  Offset? _trackpadPhotoGestureCanvasFocal;
+  bool _trackpadPhotoPinchActive = false;
   bool _isCropHandleGestureActive = false;
   bool _fullscreenBottomHoverLeft = false;
   bool _fullscreenBottomHoverRight = false;
@@ -897,10 +1192,23 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
   Timer? _arrowRepeatDelay;
   Timer? _arrowRepeatTick;
   LogicalKeyboardKey? _heldArrowKey;
+  Timer? _approximateFrameRepeatTick;
+  LogicalKeyboardKey? _heldApproximateFrameKey;
+  String? _heldApproximateFrameVideoId;
 
-  bool get _showDesktopTopBar => isDesktopPlatform && !_isFullscreen;
+  static const Duration _approximateFrameRepeatInterval = Duration(
+    milliseconds: 100,
+  );
+
+  bool get _showDesktopTopBar =>
+      isDesktopPlatform && !_isFullscreen && !widget.embeddedInConcept;
 
   void _popCollageRoute() {
+    final onClose = widget.onClose;
+    if (onClose != null) {
+      onClose();
+      return;
+    }
     if (!Platform.isIOS) {
       Navigator.pop(context);
       return;
@@ -951,6 +1259,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
       ),
       onAllPhotos: () => Navigator.pushNamed(context, '/all_photos'),
       onCollages: () => Navigator.pushNamed(context, '/my_collages'),
+      onConcepts: () => Navigator.pushNamed(context, '/concepts'),
       onTags: () => Navigator.pushNamed(context, '/all_tags'),
       onSettings: _openSettings,
       title: _currentCollage?.title ?? 'Collage',
@@ -1024,8 +1333,59 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     _arrowRepeatTick = null;
   }
 
+  void _startApproximateFrameRepeat(LogicalKeyboardKey key) {
+    if (_heldApproximateFrameKey == key &&
+        _approximateFrameRepeatTick != null) {
+      return;
+    }
+    final activeItemIndex = _activeItemIndex;
+    if (activeItemIndex == null ||
+        activeItemIndex < 0 ||
+        activeItemIndex >= _items.length ||
+        !_controller.isApproximateFrameSteppingFor(activeItemIndex)) {
+      return;
+    }
+
+    _cancelApproximateFrameRepeat();
+    _heldApproximateFrameKey = key;
+    _heldApproximateFrameVideoId = _items[activeItemIndex].id;
+    _approximateFrameRepeatTick = Timer.periodic(
+      _approximateFrameRepeatInterval,
+      (_) {
+        final heldKey = _heldApproximateFrameKey;
+        final heldVideoId = _heldApproximateFrameVideoId;
+        if (heldKey == null ||
+            heldVideoId == null ||
+            _activeItemIndex == null ||
+            _activeItemIndex! < 0 ||
+            _activeItemIndex! >= _items.length ||
+            _items[_activeItemIndex!].id != heldVideoId ||
+            !_controller.isApproximateFrameSteppingFor(_activeItemIndex)) {
+          _cancelApproximateFrameRepeat();
+          return;
+        }
+        unawaited(_seekActiveVideoBySeconds(
+          heldKey == LogicalKeyboardKey.comma ? -1 : 1,
+        ));
+      },
+    );
+  }
+
+  void _cancelApproximateFrameRepeat() {
+    _heldApproximateFrameKey = null;
+    _heldApproximateFrameVideoId = null;
+    _approximateFrameRepeatTick?.cancel();
+    _approximateFrameRepeatTick = null;
+  }
+
+  void _handleCollageFocusChanged() {
+    if (!_focusNode.hasFocus) _cancelApproximateFrameRepeat();
+  }
+
   // --- UI ---
   Color _backgroundColor = Colors.black;
+  String? _backgroundTextureId;
+  double _backgroundTextureOpacity = .22;
   bool _isPrivate = false;
   bool _isFullscreen = false;
   bool _wasMaximizedBeforeFullscreen = false;
@@ -1076,8 +1436,13 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
 
     _currentCollage = widget.initialCollage;
     _isPrivate = widget.initialCollage?.isPrivate ?? false;
-    _importService = context.read<DragDropImportService>();
-    _importService.registerCollageHandler(_handleImportedPhotos);
+    try {
+      _importService = context.read<DragDropImportService>();
+      _importService?.registerCollageHandler(_handleImportedPhotos);
+      _importService?.registerCollageTextHandler(_handlePastedText);
+    } on ProviderNotFoundException {
+      // Embedded/test collages can work without desktop file-drop support.
+    }
 
     _controller = CollageController(
       items: _items,
@@ -1086,6 +1451,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     );
 
     _focusNode.requestFocus();
+    _focusNode.addListener(_handleCollageFocusChanged);
     _transformationController.addListener(_handleTransformChanged);
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
@@ -1097,6 +1463,183 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
         _showForInitDeleteIcon = false;
       });
     });
+    _listenToIncomingDrag(widget.incomingDrag);
+  }
+
+  @override
+  void didUpdateWidget(covariant PhotoCollageWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.incomingDrag, oldWidget.incomingDrag)) {
+      _listenToIncomingDrag(widget.incomingDrag);
+    }
+    if (widget.embeddedInConcept && widget.allPhotos != oldWidget.allPhotos) {
+      _syncAllPhotosFromWidget();
+      final allowed = widget.allPhotos.map((photo) => photo.id).toSet();
+      final previousLength = _items.length;
+      _items.removeWhere(
+        (item) => item.photo.id != 'dummy' && !allowed.contains(item.photo.id),
+      );
+      if (_items.length != previousLength) {
+        _activeItemIndex = null;
+        _scheduleEmbeddedSave();
+      }
+    }
+  }
+
+  @override
+  void setState(VoidCallback fn) {
+    super.setState(fn);
+    _scheduleEmbeddedSave();
+  }
+
+  void _scheduleEmbeddedSave() {
+    if (!_embeddedAutosaveGate.canSave ||
+        !widget.embeddedInConcept ||
+        widget.onEmbeddedChanged == null) {
+      return;
+    }
+    _embeddedSaveDebounce?.cancel();
+    _embeddedSaveDebounce = Timer(const Duration(milliseconds: 350), () {
+      _persistEmbeddedSnapshotNow();
+    });
+  }
+
+  void _persistEmbeddedSnapshotNow() {
+    if (!_embeddedAutosaveGate.canSave ||
+        !widget.embeddedInConcept ||
+        widget.onEmbeddedChanged == null ||
+        !mounted) {
+      return;
+    }
+    _embeddedSaveDebounce?.cancel();
+    final snapshot = _buildEmbeddedSnapshot();
+    final signatureData = snapshot.toJson()..remove('dateUpdated');
+    final signature = jsonEncode(signatureData);
+    if (signature == _lastEmbeddedSnapshot) return;
+    _lastEmbeddedSnapshot = signature;
+    unawaited(widget.onEmbeddedChanged!(snapshot));
+  }
+
+  Collage _buildEmbeddedSnapshot() {
+    final existing = _currentCollage;
+    final now = DateTime.now();
+    final items = <CollageItem>[
+      for (final item in _items)
+        CollageItem(
+          fileName: item.photo.fileName,
+          photoId: item.photo.id == 'dummy' ? null : item.photo.id,
+          offsetX: item.offset.dx,
+          offsetY: item.offset.dy,
+          scale: item.scale,
+          rotation: item.rotation,
+          baseWidth: item.baseWidth,
+          baseHeight: item.baseHeight,
+          internalOffsetX: item.internalOffset.dx,
+          internalOffsetY: item.internalOffset.dy,
+          brightness: item.brightness,
+          saturation: item.saturation,
+          temp: item.temp,
+          hue: item.hue,
+          contrast: item.contrast,
+          opacity: item.opacity,
+          cropRectLeft: item.cropRect.left,
+          cropRectTop: item.cropRect.top,
+          cropRectRight: item.cropRect.right,
+          cropRectBottom: item.cropRect.bottom,
+          zIndex: item.zIndex,
+          videoStartFrac: _videoStates[item.id]?.startFrac,
+          videoEndFrac: _videoStates[item.id]?.endFrac,
+          videoSpeed: _videoStates[item.id]?.speed,
+          flipX: item.flipX,
+        ),
+    ];
+    final zones = <CollageViewZoneEntry>[
+      for (var index = 0; index < _viewZones.length; index++)
+        if (_viewZones[index] case final zone?)
+          CollageViewZoneEntry(
+            index: index,
+            translationX: zone.translation.dx,
+            translationY: zone.translation.dy,
+            scale: zone.scale,
+          ),
+    ];
+    return Collage(
+      id: existing?.id ?? const Uuid().v4(),
+      title: existing?.title ?? 'Concept Canvas',
+      backgroundColorValue: _backgroundColor.toARGB32(),
+      backgroundTextureId: _backgroundTextureId,
+      backgroundTextureOpacity: _backgroundTextureOpacity,
+      items: items,
+      dateCreated: existing?.dateCreated ?? now,
+      dateUpdated: now,
+      canvasOffsetX:
+          TransformMath.getTranslation(_transformationController.value).dx,
+      canvasOffsetY:
+          TransformMath.getTranslation(_transformationController.value).dy,
+      canvasScale: TransformMath.getScale(_transformationController.value),
+      viewZones: zones,
+      drawingStrokes: _drawingStrokes
+          .map((stroke) => CollageDrawingStroke.fromJson(stroke.toJson()))
+          .toList(growable: false),
+      textItems: _textItems
+          .map((item) => CollageTextItem.fromJson(item.toJson()))
+          .toList(growable: false),
+    );
+  }
+
+  void _listenToIncomingDrag(ConceptReferenceDragSession? session) {
+    if (session == null || identical(session, _listenedIncomingDrag)) return;
+    _listenedIncomingDrag = session;
+    _incomingDragActive = true;
+    unawaited(_consumeIncomingDrag(session));
+  }
+
+  Future<void> _consumeIncomingDrag(
+    ConceptReferenceDragSession session,
+  ) async {
+    final globalPosition = await session.completed;
+    if (!mounted) return;
+    setState(() => _incomingDragActive = false);
+    if (globalPosition == null) return;
+
+    final photosById = <String, Photo>{
+      for (final photo in _allPhotosLocal) photo.id: photo,
+    };
+    final photos = session.references
+        .map((reference) => photosById[reference.photoId])
+        .whereType<Photo>()
+        .toList(growable: false);
+    if (photos.isEmpty) return;
+
+    final added = <CollagePhotoState>[];
+    for (final photo in photos) {
+      added.add(_createCollagePhotoState(photo));
+    }
+    setState(() {
+      // Concept Gallery drag is another import path into the same Collage.
+      // Dropped-photo layout is calculated in viewport coordinates. Using
+      // the transformed collage box here would invert the canvas transform
+      // once now and then a second time in _screenToCanvas below.
+      final localDrop = _globalToViewportPoint(globalPosition);
+      if (localDrop != null && session.sourceDisplaySizes.isNotEmpty) {
+        _layoutDroppedPhotoBatch(
+          added,
+          localDrop,
+          session.sourceDisplaySizes,
+          sourceDragAnchor: session.sourceDragAnchor,
+        );
+      } else {
+        // Non-gallery imports do not carry a source card size and retain the
+        // regular centered import layout.
+        _layoutNewPhotoBatch(added);
+      }
+      for (final item in added) {
+        _controller.addState(item, initialOffset: item.offset);
+      }
+      _activeItemIndex = _items.length - 1;
+      _maxZIndex = _controller.maxZIndex;
+    });
+    HapticFeedback.mediumImpact();
   }
 
   void _ensureViewZoneState() {
@@ -1213,7 +1756,17 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
 
     if (!_hasAutoFitted) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
-        final saved = await _prefs.loadCollageScale();
+        final initial = widget.initialCollage;
+        final hasDurableViewport = initial?.canvasOffsetX != null &&
+            initial?.canvasOffsetY != null &&
+            initial?.canvasScale != null;
+        // Embedded canvases own their viewport. Waiting for the unrelated
+        // global collage-scale preference delayed hydration and could discard
+        // the user's first gesture after opening a Concept.
+        final saved =
+            initial != null && !hasDurableViewport && !widget.embeddedInConcept
+                ? await _prefs.loadCollageScale()
+                : null;
         if (!mounted) return;
         if (widget.initialCollage == null) {
           final size = _viewportSize();
@@ -1234,6 +1787,19 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
           );
           _setTransform(
               TransformMath.matrixFromOffsetScale(translation, savedScale));
+        } else if (widget.embeddedInConcept &&
+            widget.initialCollage?.canvasScale == null) {
+          // A new Concept Canvas should feel like a close view into a much
+          // larger field, with generous room to zoom out. Three quarters of
+          // the logarithmic slider is intentional: using a linear 75% of the
+          // 60x maximum would start far too close.
+          final scale = _sliderValueToScale(.75);
+          final size = _viewportSize();
+          final center = Offset(size.width / 2, size.height / 2);
+          final translation =
+              Offset(center.dx * (1 - scale), center.dy * (1 - scale));
+          _setTransform(
+              TransformMath.matrixFromOffsetScale(translation, scale));
         } else if (saved != null) {
           final clamped = saved.clamp(_minCollageScale, _maxCollageScale);
           final translation =
@@ -1248,6 +1814,16 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
         _ensureDefaultViewZone();
         _updateDeleteRect();
         _hasAutoFitted = true;
+        if (widget.embeddedInConcept) {
+          // Rebuilds required to reconstruct items and load preferences must
+          // never persist the controller's temporary identity matrix over the
+          // durable Concept snapshot. Autosave starts only after the saved
+          // transform has been applied.
+          _embeddedAutosaveGate.markHydrated();
+          final hydrated = _buildEmbeddedSnapshot();
+          final signatureData = hydrated.toJson()..remove('dateUpdated');
+          _lastEmbeddedSnapshot = jsonEncode(signatureData);
+        }
       });
     }
   }
@@ -1279,6 +1855,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     _ignoreTransformUpdates = true;
     _transformationController.value = matrix;
     _ignoreTransformUpdates = false;
+    _scheduleEmbeddedSave();
   }
 
   Future<void> _saveCollageScale(double scale) async {
@@ -1414,6 +1991,9 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
 
   void _initCollageFromExisting(Collage collage) {
     _backgroundColor = Color(collage.backgroundColorValue);
+    _backgroundTextureId = collage.backgroundTextureId;
+    _backgroundTextureOpacity =
+        (collage.backgroundTextureOpacity ?? .22).clamp(0.0, 1.0);
     _isPrivate = collage.isPrivate ?? false;
     _pendingInitialLayout = false;
 
@@ -1431,7 +2011,9 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
 
     for (final src in collage.items) {
       final photo = widget.allPhotos.firstWhere(
-        (p) => p.fileName == src.fileName,
+        (p) => src.photoId != null
+            ? p.id == src.photoId
+            : p.fileName == src.fileName,
         orElse: () => Photo(
           folderIds: [],
           comment: '',
@@ -1588,16 +2170,53 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
   // ----------------------------
 
   Future<void> _seekActiveVideoBySeconds(int deltaSeconds) async {
-    await _controller.seekActiveVideoBySeconds(
+    final activeIsFrameStepping =
+        _controller.isApproximateFrameSteppingFor(_activeItemIndex);
+    final direction = deltaSeconds.isNegative ? -1 : 1;
+    final activeItemIndex = _activeItemIndex;
+    final frameStep = activeItemIndex == null ||
+            activeItemIndex < 0 ||
+            activeItemIndex >= _items.length
+        ? CollageController.approximateFrameStep
+        : _videoStates[_items[activeItemIndex].id]?.approximateFrameStep ??
+            CollageController.approximateFrameStep;
+    await _controller.seekActiveVideoBy(
       activeItemIndex: _activeItemIndex,
-      deltaSeconds: deltaSeconds,
+      delta: activeIsFrameStepping
+          ? frameStep * direction
+          : Duration(seconds: deltaSeconds),
     );
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  Future<void> _enableApproximateFrameStepping() async {
+    final activeItemIndex = _activeItemIndex;
+    final enabled =
+        await _controller.enableApproximateFrameStepping(activeItemIndex);
+    if (enabled &&
+        activeItemIndex != null &&
+        activeItemIndex >= 0 &&
+        activeItemIndex < _items.length) {
+      unawaited(_controller.loadApproximateFrameStep(
+        activeItemIndex: activeItemIndex,
+        filePath: _resolvePhotoPath(_items[activeItemIndex].photo),
+      ));
+    }
+    // A selection change while pause() was in flight must not leave the
+    // newly active item in the previous video's frame-step mode.
+    if (_activeItemIndex != activeItemIndex) {
+      _controller.clearApproximateFrameStepping();
+    }
     if (!mounted) return;
     setState(() {});
   }
 
   Future<void> _toggleActiveVideoPlayPause() async {
     await _controller.toggleActiveVideoPlayPause(_activeItemIndex);
+    if (!_controller.isApproximateFrameSteppingFor(_activeItemIndex)) {
+      _cancelApproximateFrameRepeat();
+    }
     if (!mounted) return;
     setState(() {});
   }
@@ -1666,6 +2285,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
         _iosCollageControlsExpanded = false;
       }
     });
+    widget.onFullscreenChanged?.call(next);
     if (isMobilePlatform) {
       if (next) {
         await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
@@ -1695,6 +2315,20 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
         if (!_wasMaximizedBeforeFullscreen) {
           await windowManager.unmaximize();
         }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _restoreDesktopWindowChrome() async {
+    if (!isMacOSDesktopPlatform || !_isFullscreen) return;
+    try {
+      WakelockPlus.disable();
+      await windowManager.setTitleBarStyle(
+        TitleBarStyle.hidden,
+        windowButtonVisibility: true,
+      );
+      if (!_wasMaximizedBeforeFullscreen) {
+        await windowManager.unmaximize();
       }
     } catch (_) {}
   }
@@ -1748,131 +2382,270 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     await _prefs.markTutorPassed();
   }
 
+  _BackgroundTextureOption? get _selectedBackgroundTexture {
+    final id = _backgroundTextureId;
+    if (id == null) return null;
+    for (final option in _backgroundTextureOptions) {
+      if (option.id == id) return option;
+    }
+    return null;
+  }
+
+  Widget _buildCanvasBackground() {
+    final texture = _selectedBackgroundTexture;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        ColoredBox(color: _backgroundColor),
+        if (texture != null && _backgroundTextureOpacity > 0)
+          IgnorePointer(
+            child: Opacity(
+              opacity: _backgroundTextureOpacity,
+              child: Image.asset(
+                texture.assetPath,
+                alignment: Alignment.topLeft,
+                // The background lives inside the zoomed Canvas. Counteract
+                // that transform so one source pixel remains approximately
+                // one viewport pixel instead of turning into a huge blurred
+                // block at the Concept Canvas' high default zoom.
+                scale: math.max(_collageScale, .001),
+                fit: BoxFit.none,
+                repeat: ImageRepeat.repeat,
+                filterQuality: FilterQuality.low,
+                gaplessPlayback: true,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
   void _showColorPickerDialog() {
     final oldColor = _backgroundColor;
+    final oldTextureId = _backgroundTextureId;
+    final oldTextureOpacity = _backgroundTextureOpacity;
     Color tempColor = _backgroundColor;
 
     showDialog(
       context: context,
-      builder: (_) {
-        return AlertDialog(
-          title: const Text('Pick Background Color'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                BlockPicker(
-                  pickerColor: tempColor,
-                  availableColors: const [
-                    Colors.white,
-                    Colors.black,
-                    Color(0xFF111111),
-                    Colors.grey,
-                    Colors.blueGrey,
-                    Colors.brown,
-                    Colors.red,
-                    Colors.redAccent,
-                    Colors.pink,
-                    Colors.purple,
-                    Colors.indigo,
-                    Colors.blue,
-                    Colors.lightBlue,
-                    Colors.cyan,
-                    Colors.teal,
-                    Colors.green,
-                    Colors.lightGreen,
-                    Colors.lime,
-                    Colors.yellow,
-                    Colors.amber,
-                    Colors.orange,
-                    Colors.deepOrange,
-                  ],
-                  layoutBuilder: (context, colors, child) {
-                    return SizedBox(
-                      width: 260,
-                      height: 150,
-                      child: GridView.count(
-                        crossAxisCount: 8,
-                        crossAxisSpacing: 3,
-                        mainAxisSpacing: 3,
-                        children: [for (final c in colors) child(c)],
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          void refresh(VoidCallback update) {
+            setState(update);
+            setDialogState(() {});
+          }
+
+          Widget textureTile(_BackgroundTextureOption? option) {
+            final selected = _backgroundTextureId == option?.id;
+            return InkWell(
+              key: Key('collage-background-texture-${option?.id ?? 'none'}'),
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => refresh(() {
+                _backgroundTextureId = option?.id;
+              }),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Expanded(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: _backgroundColor,
+                        borderRadius: BorderRadius.circular(7),
+                        border: Border.all(
+                          color: selected
+                              ? context.appThemeColors.text
+                              : context.appThemeColors.border,
+                          width: selected ? 2 : 1,
+                        ),
                       ),
-                    );
-                  },
-                  itemBuilder: (color, isCurrentColor, changeColor) {
-                    final isLight = color.computeLuminance() > 0.7;
-                    return Center(
-                      child: SizedBox(
-                        width: 22,
-                        height: 22,
-                        child: DecoratedBox(
+                      clipBehavior: Clip.antiAlias,
+                      child: option == null
+                          ? Center(
+                              child: Icon(
+                                Icons.block,
+                                size: 18,
+                                color: context.appThemeColors.subtle,
+                              ),
+                            )
+                          : Opacity(
+                              opacity: _backgroundTextureOpacity,
+                              child: Image.asset(
+                                option.assetPath,
+                                width: double.infinity,
+                                height: double.infinity,
+                                fit: BoxFit.cover,
+                                filterQuality: FilterQuality.low,
+                              ),
+                            ),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    option?.label ?? 'None',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                ],
+              ),
+            );
+          }
+
+          return AlertDialog(
+            title: const Text('Background'),
+            content: SizedBox(
+              width: 430,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Color',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 10),
+                    BlockPicker(
+                      pickerColor: tempColor,
+                      availableColors: const [
+                        Colors.white,
+                        Colors.black,
+                        Color(0xFF111111),
+                        Colors.grey,
+                        Colors.blueGrey,
+                        Colors.brown,
+                        Colors.red,
+                        Colors.redAccent,
+                        Colors.pink,
+                        Colors.purple,
+                        Colors.indigo,
+                        Colors.blue,
+                        Colors.lightBlue,
+                        Colors.cyan,
+                        Colors.teal,
+                        Colors.green,
+                        Colors.lightGreen,
+                        Colors.lime,
+                        Colors.yellow,
+                        Colors.amber,
+                        Colors.orange,
+                        Colors.deepOrange,
+                      ],
+                      layoutBuilder: (context, colors, child) => SizedBox(
+                        height: 102,
+                        child: GridView.count(
+                          crossAxisCount: 11,
+                          crossAxisSpacing: 5,
+                          mainAxisSpacing: 5,
+                          children: [for (final color in colors) child(color)],
+                        ),
+                      ),
+                      itemBuilder: (color, isCurrentColor, changeColor) {
+                        final isLight = color.computeLuminance() > .7;
+                        return DecoratedBox(
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
                             color: color,
                             border: Border.all(
-                              color: isLight ? Colors.black12 : Colors.white12,
-                              width: 1,
+                              color: isCurrentColor
+                                  ? context.appThemeColors.text
+                                  : context.appThemeColors.border,
+                              width: isCurrentColor ? 2 : 1,
                             ),
                           ),
-                          child: Material(
-                            color: Colors.transparent,
-                            child: InkWell(
-                              onTap: changeColor,
-                              customBorder: const CircleBorder(),
-                              child: AnimatedOpacity(
-                                duration: const Duration(milliseconds: 150),
-                                opacity: isCurrentColor ? 1 : 0,
-                                child: Icon(
-                                  Icons.check,
-                                  color: isLight ? Colors.black : Colors.white,
-                                  size: 10,
-                                ),
-                              ),
-                            ),
+                          child: InkWell(
+                            onTap: changeColor,
+                            customBorder: const CircleBorder(),
+                            child: isCurrentColor
+                                ? Icon(
+                                    Icons.check,
+                                    color:
+                                        isLight ? Colors.black : Colors.white,
+                                    size: 12,
+                                  )
+                                : null,
+                          ),
+                        );
+                      },
+                      onColorChanged: (color) {
+                        tempColor = color;
+                        refresh(() => _backgroundColor = color);
+                      },
+                    ),
+                    const SizedBox(height: 18),
+                    Divider(color: context.appThemeColors.border, height: 1),
+                    const SizedBox(height: 16),
+                    const Text(
+                      'Surface',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      height: 150,
+                      child: GridView.count(
+                        physics: const NeverScrollableScrollPhysics(),
+                        crossAxisCount: 4,
+                        crossAxisSpacing: 8,
+                        mainAxisSpacing: 8,
+                        childAspectRatio: 1.35,
+                        children: [
+                          textureTile(null),
+                          for (final option in _backgroundTextureOptions)
+                            textureTile(option),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        const Text('Texture intensity'),
+                        const Spacer(),
+                        Text(
+                          '${(_backgroundTextureOpacity * 100).round()}%',
+                          style: TextStyle(
+                            color: context.appThemeColors.subtle,
+                            fontFeatures: const [
+                              FontFeature.tabularFigures(),
+                            ],
                           ),
                         ),
-                      ),
-                    );
-                  },
-                  onColorChanged: (c) {
-                    tempColor = c;
-                    setState(() => _backgroundColor = tempColor);
-                  },
+                      ],
+                    ),
+                    Slider(
+                      key: const Key('collage-background-texture-opacity'),
+                      min: 0,
+                      max: .65,
+                      value: _backgroundTextureOpacity.clamp(0, .65),
+                      onChanged: _backgroundTextureId == null
+                          ? null
+                          : (value) => refresh(
+                                () => _backgroundTextureOpacity = value,
+                              ),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 8),
-                SizedBox(
-                  width: 260,
-                  child: HueRingPicker(
-                    pickerColor: tempColor,
-                    onColorChanged: (c) {
-                      tempColor = c;
-                      setState(() => _backgroundColor = tempColor);
-                    },
-                    colorPickerHeight: 140,
-                    hueRingStrokeWidth: 14,
-                    enableAlpha: false,
-                    displayThumbColor: false,
-                    portraitOnly: true,
-                  ),
-                ),
-              ],
+              ),
             ),
-          ),
-          actions: [
-            TextButton(
-              child: const Text('Cancel'),
-              onPressed: () {
-                setState(() => _backgroundColor = oldColor);
-                Navigator.pop(context);
-              },
-            ),
-            TextButton(
-              child: const Text('OK'),
-              onPressed: () => Navigator.pop(context),
-            ),
-          ],
-        );
-      },
+            actions: [
+              TextButton(
+                onPressed: () {
+                  setState(() {
+                    _backgroundColor = oldColor;
+                    _backgroundTextureId = oldTextureId;
+                    _backgroundTextureOpacity = oldTextureOpacity;
+                  });
+                  Navigator.pop(dialogContext);
+                },
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Done'),
+              ),
+            ],
+          );
+        },
+      ),
     );
   }
 
@@ -1904,7 +2677,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     }
   }
 
-  void _showAllPhotosSheet() {
+  void _showAllPhotosSheet({Offset? globalPlacementPoint}) {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -1914,37 +2687,50 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
         return FractionallySizedBox(
           widthFactor: 1,
           heightFactor: 1,
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(
-                maxWidth: 1000,
-              ),
-              child: Container(
-                decoration: const BoxDecoration(
-                  color: Colors.black,
-                  borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+          child: DraggablePhotoPickerSheet(
+            onPhotoSelected: (result) {
+              Navigator.pop(context);
+              unawaited(
+                _addPickedToCollage(
+                  <PhotoPickResult>[result],
+                  globalPlacementPoint: globalPlacementPoint,
                 ),
-                child: PhotoPickerWidget(
-                  onPhotoSelected: (result) {
-                    Navigator.pop(context);
-                    _addPickedToCollage(<PhotoPickResult>[result]);
-                  },
-                  onMultiSelectDone: (List<PhotoPickResult> list) {
-                    Navigator.pop(context);
-                    _addPickedToCollage(list);
-                  },
+              );
+            },
+            onMultiSelectDone: (List<PhotoPickResult> list) {
+              Navigator.pop(context);
+              unawaited(
+                _addPickedToCollage(
+                  list,
+                  globalPlacementPoint: globalPlacementPoint,
                 ),
-              ),
-            ),
+              );
+            },
           ),
         );
       },
     );
   }
 
-  void _addPickedToCollage(List<PhotoPickResult> results) {
+  Future<void> _addPickedToCollage(
+    List<PhotoPickResult> results, {
+    Offset? globalPlacementPoint,
+  }) async {
     if (results.isEmpty) return;
-    for (final result in results) {
+    var acceptedResults = results;
+    final onImportedPhotos = widget.onImportedPhotos;
+    if (onImportedPhotos != null) {
+      final accepted = await onImportedPhotos(
+        results.map((result) => result.photo).toList(growable: false),
+      );
+      if (!mounted) return;
+      final acceptedIds = accepted.map((photo) => photo.id).toSet();
+      acceptedResults = results
+          .where((result) => acceptedIds.contains(result.photo.id))
+          .toList(growable: false);
+    }
+    if (acceptedResults.isEmpty) return;
+    for (final result in acceptedResults) {
       _registerPhoto(result.photo);
       _pickContexts.putIfAbsent(
         result.contextId,
@@ -1954,18 +2740,36 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
 
     setState(() {
       final items = <CollagePhotoState>[
-        for (final result in results) _createCollagePhotoState(result.photo),
+        for (final result in acceptedResults)
+          _createCollagePhotoState(result.photo),
       ];
-      _layoutNewPhotoBatch(items);
+      _layoutNewPhotoBatch(
+        items,
+        viewportCenter: globalPlacementPoint == null
+            ? null
+            : _globalToViewportPoint(globalPlacementPoint),
+      );
       for (var i = 0; i < items.length; i++) {
         final item = items[i];
-        final result = results[i];
+        final result = acceptedResults[i];
         _controller.addState(item, initialOffset: item.offset);
         item.pickContextId = result.contextId;
         item.pickContextIndex = result.indexInContext;
       }
       _maxZIndex = _controller.maxZIndex;
     });
+  }
+
+  void _showCanvasContextMenu(Offset globalPosition) {
+    if (!isMacOSDesktopPlatform || _overviewMode || _drawingMode) return;
+    unawaited(
+      CollageCanvasContextMenu.show(
+        context: context,
+        globalPosition: globalPosition,
+        onAddImage: () =>
+            _showAllPhotosSheet(globalPlacementPoint: globalPosition),
+      ),
+    );
   }
 
   void _addPhotosToCollage(List<Photo> photos) {
@@ -1983,11 +2787,50 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
       }
       _maxZIndex = _controller.maxZIndex;
     });
+    _persistEmbeddedSnapshotNow();
+  }
+
+  void _activateAsImportDestination() {
+    _importService?.activateCanvasHandler(_handleImportedPhotos);
+    _importService?.activateCanvasTextHandler(_handlePastedText);
   }
 
   Future<void> _handleImportedPhotos(List<Photo> photos) async {
     if (!mounted) return;
-    _addPhotosToCollage(photos);
+    final accepted = widget.onImportedPhotos == null
+        ? photos
+        : await widget.onImportedPhotos!(photos);
+    if (!mounted) return;
+    _addPhotosToCollage(accepted);
+  }
+
+  Future<void> _handlePastedText(String text) async {
+    if (!mounted || text.trim().isEmpty) return;
+    final viewport = _viewportSize();
+    final center = _screenToCanvas(viewport.center(Offset.zero));
+    const width = 92.0;
+    const fontSize = 8.0;
+    setState(() {
+      _maxZIndex++;
+      _controller.maxZIndex = _maxZIndex;
+      _textItems.add(
+        CollageTextItem(
+          id: const Uuid().v4(),
+          text: text,
+          offsetX: center.dx - width / 2,
+          offsetY: center.dy - fontSize,
+          width: width,
+          fontSize: fontSize,
+          colorValue: Colors.white.toARGB32(),
+          opacity: 1.0,
+          fontFamily: 'Arial',
+          bold: false,
+          italic: false,
+          textAlign: CollageTextItem.alignCenter,
+          zIndex: _maxZIndex,
+        ),
+      );
+    });
   }
 
   Future<void> _onGenerateCollage() async {
@@ -3210,6 +4053,8 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
       existing: saveAsNew ? null : existing,
       titleForNew: title,
       backgroundColorValue: _backgroundColor.value,
+      backgroundTextureId: _backgroundTextureId,
+      backgroundTextureOpacity: _backgroundTextureOpacity,
       items: _items,
       videoStates: _videoStates,
       isPrivate: _isPrivate,
@@ -3403,6 +4248,12 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     return canvasBox?.globalToLocal(globalPoint);
   }
 
+  Offset? _globalToViewportPoint(Offset globalPoint) {
+    final viewportBox =
+        _viewportStackKey.currentContext?.findRenderObject() as RenderBox?;
+    return viewportBox?.globalToLocal(globalPoint);
+  }
+
   Offset _canvasToScreen(Offset canvas) {
     final topInset = isMobilePlatform && !_isFullscreen
         ? MediaQuery.of(context).padding.top
@@ -3441,17 +4292,23 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     item.offset = Offset(nextX, nextY);
   }
 
-  void _layoutNewPhotoBatch(List<CollagePhotoState> items) {
+  void _layoutNewPhotoBatch(
+    List<CollagePhotoState> items, {
+    Offset? viewportCenter,
+  }) {
     final viewportSize = _viewportSize();
     final topInset = isMobilePlatform && !_isFullscreen
         ? MediaQuery.of(context).padding.top
         : 0.0;
-    final visibleViewport = Rect.fromLTRB(
+    final defaultViewport = Rect.fromLTRB(
       0,
       topInset,
       viewportSize.width,
       viewportSize.height,
     );
+    final visibleViewport = viewportCenter == null
+        ? defaultViewport
+        : defaultViewport.shift(viewportCenter - defaultViewport.center);
     final canvasScale = TransformMath.getScale(
       _transformationController.value,
     );
@@ -3466,6 +4323,32 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     for (var i = 0; i < items.length && i < layout.length; i++) {
       items[i].scale = layout[i].scale;
       items[i].offset = _screenToCanvas(layout[i].screenOffset);
+    }
+  }
+
+  void _layoutDroppedPhotoBatch(
+    List<CollagePhotoState> items,
+    Offset localDropPoint,
+    List<Size> sourceDisplaySizes, {
+    Offset? sourceDragAnchor,
+  }) {
+    final canvasScale = TransformMath.getScale(
+      _transformationController.value,
+    );
+    final layout = calculateDroppedPhotoLayout(
+      itemSizes: <Size>[
+        for (final item in items) Size(item.baseWidth, item.baseHeight),
+      ],
+      sourceDisplaySizes: sourceDisplaySizes,
+      dropPoint: localDropPoint,
+      canvasScale: canvasScale,
+      sourceDragAnchor: sourceDragAnchor,
+    );
+
+    for (var i = 0; i < items.length && i < layout.length; i++) {
+      items[i].scale = layout[i].scale;
+      items[i].offset = _screenToCanvas(layout[i].screenOffset);
+      items[i].rotation = layout[i].rotation;
     }
   }
 
@@ -3485,17 +4368,21 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
         final previewPath = PhotoPathHelper().getFullPath(photo.videoPreview!);
         final previewFile = File(previewPath);
         if (previewFile.existsSync()) {
-          final decoded = img.decodeImage(previewFile.readAsBytesSync());
-          if (decoded != null && decoded.width > 0 && decoded.height > 0) {
-            debugPrint(
-              '[Collage] video preview size: ${decoded.width}x${decoded.height}',
-            );
-            final shortSide = math.min(decoded.width, decoded.height);
-            final scale = targetShortSide / shortSide;
-            return Size(
-              decoded.width * scale,
-              decoded.height * scale,
-            );
+          try {
+            final decoded = img.decodeImage(previewFile.readAsBytesSync());
+            if (decoded != null && decoded.width > 0 && decoded.height > 0) {
+              debugPrint(
+                '[Collage] video preview size: ${decoded.width}x${decoded.height}',
+              );
+              final shortSide = math.min(decoded.width, decoded.height);
+              final scale = targetShortSide / shortSide;
+              return Size(
+                decoded.width * scale,
+                decoded.height * scale,
+              );
+            }
+          } catch (_) {
+            // Corrupt or temporarily unavailable previews use the fallback.
           }
         }
       }
@@ -3506,10 +4393,14 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     final fullPath = _resolvePhotoPath(photo);
     final file = File(fullPath);
     if (file.existsSync()) {
-      final decoded = img.decodeImage(file.readAsBytesSync());
-      if (decoded != null && decoded.width > 0) {
-        final height = decoded.height * (targetShortSide / decoded.width);
-        return Size(targetShortSide, height);
+      try {
+        final decoded = img.decodeImage(file.readAsBytesSync());
+        if (decoded != null && decoded.width > 0) {
+          final height = decoded.height * (targetShortSide / decoded.width);
+          return Size(targetShortSide, height);
+        }
+      } catch (_) {
+        // Keep the editor usable while the source file is invalid/unavailable.
       }
     }
 
@@ -3566,8 +4457,12 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
         : _buildTextResizeViewportOverlay(activeText);
 
     return PopScope<void>(
-      canPop: !Platform.isIOS || _allowIOSRoutePop,
+      canPop: widget.onClose == null && (!Platform.isIOS || _allowIOSRoutePop),
       onPopInvokedWithResult: (didPop, result) {
+        if (!didPop && widget.onClose != null) {
+          widget.onClose!();
+          return;
+        }
         if (!didPop && _allowIOSRoutePop && mounted) {
           setState(() => _allowIOSRoutePop = false);
         }
@@ -3596,6 +4491,21 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
               _startArrowRepeat(event.logicalKey);
               return KeyEventResult.handled;
             }
+            return KeyEventResult.handled;
+          }
+
+          final isFrameStepKey = event.logicalKey == LogicalKeyboardKey.comma ||
+              event.logicalKey == LogicalKeyboardKey.period;
+          if (event is KeyUpEvent &&
+              isFrameStepKey &&
+              _heldApproximateFrameKey == event.logicalKey) {
+            _cancelApproximateFrameRepeat();
+            return KeyEventResult.handled;
+          }
+          if (event is KeyRepeatEvent &&
+              isFrameStepKey &&
+              _heldApproximateFrameKey == event.logicalKey) {
+            // The bounded timer owns cadence instead of OS key-repeat.
             return KeyEventResult.handled;
           }
 
@@ -3657,16 +4567,19 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
           }
 
           if (event.logicalKey == LogicalKeyboardKey.keyS) {
+            if (widget.embeddedInConcept) return KeyEventResult.ignored;
             _onSaveCollageToDb();
             return KeyEventResult.handled;
           }
 
           if (event.logicalKey == LogicalKeyboardKey.keyP) {
+            if (widget.embeddedInConcept) return KeyEventResult.ignored;
             setState(() => _isPrivate = !_isPrivate);
             return KeyEventResult.handled;
           }
 
           if (event.logicalKey == LogicalKeyboardKey.keyI) {
+            if (widget.embeddedInConcept) return KeyEventResult.ignored;
             _onGenerateCollage();
             return KeyEventResult.handled;
           }
@@ -3714,6 +4627,27 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
 
           final shift = HardwareKeyboard.instance.isShiftPressed;
 
+          // Cmd+, / Cmd+. pauses the selected video and enables approximate
+          // time-based frame stepping. FFprobe metadata may refine the initial
+          // 42 ms fallback once it arrives; actual decoded frames can still
+          // repeat or skip, especially for variable-frame-rate video.
+          final command = HardwareKeyboard.instance.isMetaPressed;
+          if (isMacOSDesktopPlatform && command && isFrameStepKey) {
+            _enableApproximateFrameStepping();
+            return KeyEventResult.handled;
+          }
+
+          if (isFrameStepKey &&
+              !shift &&
+              !command &&
+              _controller.isApproximateFrameSteppingFor(_activeItemIndex)) {
+            unawaited(_seekActiveVideoBySeconds(
+              event.logicalKey == LogicalKeyboardKey.comma ? -1 : 1,
+            ));
+            _startApproximateFrameRepeat(event.logicalKey);
+            return KeyEventResult.handled;
+          }
+
           if (event.logicalKey == LogicalKeyboardKey.comma && shift) {
             _seekActiveVideoBySeconds(-5);
             return KeyEventResult.handled;
@@ -3748,18 +4682,29 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                             Size(constraints.maxWidth, constraints.maxHeight);
                         final canvasSize = _currentCanvasSize();
                         final topInset = isMobile && !_isFullscreen
-                            ? MediaQuery.of(context).padding.top
+                            ? MediaQuery.of(context).padding.top +
+                                (widget.embeddedInConcept
+                                    ? kToolbarHeight
+                                    : 0.0)
                             : 0.0;
 
                         return Listener(
                           behavior: HitTestBehavior.opaque,
+                          // Several Canvas widgets may stay mounted in the
+                          // desktop workspace. The one the user last touched
+                          // is the only valid destination for a global paste.
+                          onPointerDown: (_) => _activateAsImportDestination(),
                           onPointerPanZoomUpdate: (e) {
                             if (_overviewMode || _drawingMode) return;
+                            // Canvas zoom is deliberately disabled here, but
+                            // macOS reports pan and scale together for a
+                            // trackpad pinch. Keep the pan component so a
+                            // mixed gesture cannot lose the canvas viewport
+                            // update (and its embedded autosave).
                             final current = _transformationController.value;
                             final next = TransformMath.trackpadCanvasPan(
                               current: current,
                               panDelta: e.panDelta,
-                              gestureScale: e.scale,
                               itemGestureActive: _isItemScaleGestureActive,
                             );
                             if (!identical(next, current)) {
@@ -3769,9 +4714,14 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                           onPointerPanZoomEnd: (_) {
                             if (_overviewMode || _drawingMode) return;
                             _saveCollageScale(_collageScale);
+                            _persistEmbeddedSnapshotNow();
                           },
                           child: GestureDetector(
                             behavior: HitTestBehavior.translucent,
+                            onSecondaryTapDown: (details) =>
+                                _showCanvasContextMenu(
+                              details.globalPosition,
+                            ),
                             onTap: () {
                               if (_overviewMode) return;
                               if (_ignoreNextCanvasTap) {
@@ -3784,7 +4734,11 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                               key: _viewportStackKey,
                               children: [
                                 Positioned.fill(
-                                  child: Container(color: Colors.grey[900]),
+                                  child: Container(
+                                    color: widget.embeddedInConcept
+                                        ? context.appThemeColors.canvas
+                                        : Colors.grey[900],
+                                  ),
                                 ),
                                 Positioned.fill(
                                   child: Padding(
@@ -3803,6 +4757,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                                         _setTransform(
                                             _transformationController.value);
                                         _saveCollageScale(_collageScale);
+                                        _persistEmbeddedSnapshotNow();
                                       },
                                       child: IgnorePointer(
                                         ignoring: _overviewMode,
@@ -3826,9 +4781,8 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                                                         _endTouchCanvasPan(),
                                                     onPanCancel:
                                                         _endTouchCanvasPan,
-                                                    child: Container(
-                                                      color: _backgroundColor,
-                                                    ),
+                                                    child:
+                                                        _buildCanvasBackground(),
                                                   ),
                                                 ),
                                                 for (final item in sorted)
@@ -4014,6 +4968,21 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                 ],
               ),
               if (_instaSelectionMode) _buildInstaSelectionOverlay(),
+              if (widget.embeddedInConcept &&
+                  isMobilePlatform &&
+                  !_isFullscreen &&
+                  !_showDesktopTopBar)
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  right: 0,
+                  height: MediaQuery.paddingOf(context).top + kToolbarHeight,
+                  child: IgnorePointer(
+                    child: ColoredBox(
+                      color: context.appThemeColors.surface,
+                    ),
+                  ),
+                ),
               if (isMobile && activeText != null)
                 _buildMobileVerticalToolSlider(
                   top: (_isFullscreen
@@ -4257,6 +5226,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                 ),
               if (!_isFullscreen &&
                   !_showDesktopTopBar &&
+                  (!widget.embeddedInConcept || isMobilePlatform) &&
                   _draggingIndex == null &&
                   _draggingTextItemId == null &&
                   !_movingDrawingSelection) ...[
@@ -4277,6 +5247,25 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                   ),
                 ),
               ],
+              if (_incomingDragActive)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: (widget.embeddedInConcept
+                                ? context.appThemeColors.text
+                                : context.appThemeColors.accent)
+                            .withValues(alpha: .08),
+                        border: Border.all(
+                          color: widget.embeddedInConcept
+                              ? context.appThemeColors.text
+                              : context.appThemeColors.accent,
+                          width: 3,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
             ],
           ),
         ),
@@ -4508,8 +5497,10 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     return [
       CollageControlAction(
         icon: Iconsax.add,
-        tooltip: 'Add photo (A)',
-        onPressed: _showAllPhotosSheet,
+        tooltip: widget.embeddedInConcept
+            ? 'Add from Concept Gallery (A)'
+            : 'Add photo (A)',
+        onPressed: () => _showAllPhotosSheet(),
       ),
       CollageControlAction(
         icon: Icons.brush,
@@ -4539,25 +5530,30 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
       ),
       CollageControlAction(
         icon: Iconsax.colorfilter,
-        tooltip: 'Change background color (B)',
+        tooltip: 'Background color & texture (B)',
         onPressed: _showColorPickerDialog,
       ),
-      CollageControlAction(
-        icon: Iconsax.save_2,
-        tooltip: 'Save collage (S, hold for Save As)',
-        onPressed: _onSaveCollageToDb,
-        onLongPress: _onSaveAsCollageToDb,
-      ),
-      CollageControlAction(
-        icon: _isPrivate ? Icons.lock : Icons.lock_open,
-        tooltip: _isPrivate ? 'Private collage (P)' : 'Public collage (P)',
-        color: _isPrivate ? Colors.amber : Colors.white,
-        onPressed: () => setState(() => _isPrivate = !_isPrivate),
-      ),
+      if (!widget.embeddedInConcept) ...[
+        CollageControlAction(
+          icon: Iconsax.save_2,
+          tooltip: 'Save collage (S, hold for Save As)',
+          onPressed: _onSaveCollageToDb,
+          onLongPress: _onSaveAsCollageToDb,
+        ),
+        CollageControlAction(
+          icon: _isPrivate ? Icons.lock : Icons.lock_open,
+          tooltip: _isPrivate ? 'Private collage (P)' : 'Public collage (P)',
+          color: _isPrivate ? Colors.amber : Colors.white,
+          onPressed: () => setState(() => _isPrivate = !_isPrivate),
+        ),
+      ],
+      // Exporting is useful for both standalone collages and a Concept's
+      // embedded Canvas. Only persistence/public visibility belong to the
+      // standalone collage controls above.
       CollageControlAction(
         icon: Iconsax.image,
         tooltip: 'Save collage as image (I)',
-        color: Colors.green,
+        color: Colors.white,
         onPressed: _onGenerateCollage,
       ),
       CollageControlAction(
@@ -4566,7 +5562,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
         color: _instaSelectionMode ? Colors.amberAccent : Colors.white,
         onPressed: _toggleInstaSelectionMode,
       ),
-      if (includeCancel)
+      if (includeCancel && !widget.embeddedInConcept)
         CollageControlAction(
           icon: Icons.close,
           tooltip: 'Cancel collage',
@@ -4597,29 +5593,41 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
 
     final title = _currentCollage?.title ?? "Collage";
 
+    final embedded = widget.embeddedInConcept;
+    final headerColor = embedded ? context.appThemeColors.text : Colors.white;
+    final titleStyle = embedded
+        ? Theme.of(context).appBarTheme.titleTextStyle?.copyWith(
+              color: headerColor,
+            )
+        : const TextStyle(
+            color: Colors.white,
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
+            shadows: textShadow,
+          );
+
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         IconButton(
+          key: const Key('collage-back-button'),
           style: IconButton.styleFrom(
             backgroundColor: Colors.transparent,
             shadowColor: Colors.transparent,
             surfaceTintColor: Colors.transparent,
           ),
-          icon: const Icon(Icons.arrow_back,
-              color: Colors.white, shadows: textShadow),
+          icon: Icon(
+            Icons.arrow_back,
+            color: headerColor,
+            shadows: embedded ? null : textShadow,
+          ),
           tooltip: 'Back',
           onPressed: _popCollageRoute,
         ),
         const SizedBox(width: 4),
         Text(
           title,
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 14,
-            fontWeight: FontWeight.w600,
-            shadows: textShadow,
-          ),
+          style: titleStyle,
         ),
       ],
     );
@@ -4634,6 +5642,10 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
       ),
     ];
 
+    final embedded = widget.embeddedInConcept;
+    final headerColor = embedded ? context.appThemeColors.text : Colors.white;
+    final shadows = embedded ? null : iconShadow;
+
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -4644,8 +5656,11 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
             surfaceTintColor: Colors.transparent,
           ),
           tooltip: 'Help / Info',
-          icon: const Icon(Icons.info_outline,
-              color: Colors.white, shadows: iconShadow),
+          icon: Icon(
+            Icons.info_outline,
+            color: headerColor,
+            shadows: shadows,
+          ),
           onPressed: _showHelp,
         ),
         const SizedBox(width: 6),
@@ -4657,8 +5672,11 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
               surfaceTintColor: Colors.transparent,
             ),
             tooltip: 'Open New Window',
-            icon: const Icon(Icons.window,
-                color: Colors.white, shadows: iconShadow),
+            icon: Icon(
+              Icons.window,
+              color: headerColor,
+              shadows: shadows,
+            ),
             onPressed: () {
               WindowService.openWindow(
                 route: '/my_collages',
@@ -4679,8 +5697,8 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
             tooltip: _isIOSLandscape ? 'Portrait' : 'Landscape',
             icon: Icon(
               Icons.rotate_90_degrees_cw,
-              color: _isIOSLandscape ? Colors.amberAccent : Colors.white,
-              shadows: iconShadow,
+              color: _isIOSLandscape ? Colors.amberAccent : headerColor,
+              shadows: shadows,
             ),
             onPressed: _toggleIOSOrientation,
           ),
@@ -4693,8 +5711,11 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
             surfaceTintColor: Colors.transparent,
           ),
           tooltip: 'Toggle Fullscreen',
-          icon: const Icon(Icons.fullscreen,
-              color: Colors.white, shadows: iconShadow),
+          icon: Icon(
+            Icons.fullscreen,
+            color: headerColor,
+            shadows: shadows,
+          ),
           onPressed: _toggleFullscreen,
         ),
       ],
@@ -4825,6 +5846,83 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     );
   }
 
+  void _startTrackpadPhotoGesture(
+    CollagePhotoState item,
+    PointerPanZoomStartEvent event,
+  ) {
+    if (_overviewMode || _drawingMode || _controlsHover[item.id] == true) {
+      return;
+    }
+    _trackpadPhotoGestureItemId = item.id;
+    _trackpadPhotoGestureStartScale = item.scale;
+    _trackpadPhotoGestureStartOffset = item.offset;
+    _trackpadPhotoGestureCanvasFocal = _globalToCanvasPoint(event.position);
+    _trackpadPhotoPinchActive = false;
+  }
+
+  void _updateTrackpadPhotoGesture(
+    CollagePhotoState item,
+    PointerPanZoomUpdateEvent event,
+  ) {
+    if (_trackpadPhotoGestureItemId != item.id ||
+        _isCropHandleGestureActive ||
+        _controlsHover[item.id] == true) {
+      return;
+    }
+
+    const scaleEpsilon = .002;
+    if (!_trackpadPhotoPinchActive && (event.scale - 1).abs() <= scaleEpsilon) {
+      // A pure two-finger swipe belongs to the Canvas.
+      return;
+    }
+
+    final startScale = _trackpadPhotoGestureStartScale ?? item.scale;
+    final startOffset = _trackpadPhotoGestureStartOffset ?? item.offset;
+    final startFocal = _trackpadPhotoGestureCanvasFocal;
+    final currentFocal = _globalToCanvasPoint(event.position);
+    if (startFocal == null || currentFocal == null) return;
+
+    setState(() {
+      _trackpadPhotoPinchActive = true;
+      _isItemScaleGestureActive = true;
+      _draggingIndex = null;
+      _deleteHover = false;
+      _activeItemIndex = _items.indexOf(item);
+
+      final transform = TransformMath.photoScaleAroundFocal(
+        startScale: startScale,
+        startOffset: startOffset,
+        startCanvasFocalPoint: startFocal,
+        currentCanvasFocalPoint: currentFocal,
+        gestureScale: event.scale,
+        minScale: math.min(.05, startScale),
+        maxScale: math.max(12, startScale),
+      );
+      item.scale = transform.scale;
+      item.offset = transform.offset;
+      _clampItemOffset(item);
+    });
+  }
+
+  void _endTrackpadPhotoGesture(
+    CollagePhotoState item,
+    PointerPanZoomEndEvent _,
+  ) {
+    if (_trackpadPhotoGestureItemId != item.id) return;
+    final wasPinching = _trackpadPhotoPinchActive;
+    _trackpadPhotoGestureItemId = null;
+    _trackpadPhotoGestureStartScale = null;
+    _trackpadPhotoGestureStartOffset = null;
+    _trackpadPhotoGestureCanvasFocal = null;
+    _trackpadPhotoPinchActive = false;
+    if (!wasPinching) return;
+
+    setState(() {
+      _isItemScaleGestureActive = false;
+      _clampItemOffset(item);
+    });
+  }
+
   Widget _buildPhotoItem(CollagePhotoState item) {
     final w = item.baseWidth * item.scale;
     final h = item.baseHeight * item.scale;
@@ -4836,7 +5934,7 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
     );
 
     return Positioned(
-      key: ValueKey(item.id),
+      key: ValueKey('collage-photo-${item.photo.id}-${item.id}'),
       left: item.offset.dx,
       top: item.offset.dy,
       child: Transform(
@@ -4845,6 +5943,12 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
           builder: (_) {
             return Listener(
               behavior: HitTestBehavior.translucent,
+              onPointerPanZoomStart: (event) =>
+                  _startTrackpadPhotoGesture(item, event),
+              onPointerPanZoomUpdate: (event) =>
+                  _updateTrackpadPhotoGesture(item, event),
+              onPointerPanZoomEnd: (event) =>
+                  _endTrackpadPhotoGesture(item, event),
               onPointerDown: (e) => _tapDrag.pointerDown(item.id, e.position),
               onPointerMove: (e) => _tapDrag.pointerMove(item.id, e.position),
               onPointerUp: (_) {
@@ -4898,6 +6002,10 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                 },
                 child: PhotoTransformGestureDetector(
                   behavior: HitTestBehavior.translucent,
+                  // Trackpad two-finger gestures always belong to the Canvas,
+                  // including embedded Concept collages. Photos move only via
+                  // direct pointer drag/press gestures, matching Collages.
+                  allowPointerPanZoom: false,
                   onScaleStart: (details) {
                     _itemDragLastGlobalFocalPoint = details.focalPoint;
                     final canvasFocalPoint =
@@ -5194,6 +6302,10 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
                                   ui.controllerOwnedBySurface = true;
                                 });
                               },
+                              onPlaybackStarted: () {
+                                _controller.clearApproximateFrameStepping();
+                                _cancelApproximateFrameRepeat();
+                              },
                             ),
                           )
                         : Image.file(
@@ -5449,21 +6561,19 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
   }
 
   double _scaleToSliderValue(double scale) {
-    final min = _minCollageScale;
-    final max = _maxCollageScale;
-    final clamped = scale.clamp(min, max);
-    final logMin = math.log(min);
-    final logMax = math.log(max);
-    return (math.log(clamped) - logMin) / (logMax - logMin);
+    return CollageZoomMath.sliderForScale(
+      scale: scale,
+      minScale: _minCollageScale,
+      maxScale: _maxCollageScale,
+    );
   }
 
   double _sliderValueToScale(double t) {
-    final min = _minCollageScale;
-    final max = _maxCollageScale;
-    final logMin = math.log(min);
-    final logMax = math.log(max);
-    final clampedT = t.clamp(0.0, 1.0);
-    return math.exp(logMin + (logMax - logMin) * clampedT);
+    return CollageZoomMath.scaleForSlider(
+      position: t,
+      minScale: _minCollageScale,
+      maxScale: _maxCollageScale,
+    );
   }
 
   bool _handleViewZoneHotkeys(KeyDownEvent event) {
@@ -5982,6 +7092,16 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
 
   @override
   void dispose() {
+    _embeddedSaveDebounce?.cancel();
+    // Leaving a fullscreen collage by navigation/disposal must restore the
+    // shared macOS window chrome. Otherwise the next screen inherits hidden
+    // traffic-light buttons until the whole process is restarted.
+    unawaited(_restoreDesktopWindowChrome());
+    if (_embeddedAutosaveGate.canSave &&
+        widget.embeddedInConcept &&
+        widget.onEmbeddedChanged != null) {
+      unawaited(widget.onEmbeddedChanged!(_buildEmbeddedSnapshot()));
+    }
     if (isMobilePlatform && _isFullscreen) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
       WakelockPlus.disable();
@@ -5991,14 +7111,17 @@ class _PhotoCollageWidgetState extends State<PhotoCollageWidget> {
         DeviceOrientation.portraitUp,
       ]);
     }
-    _importService.unregisterCollageHandler(_handleImportedPhotos);
+    _importService?.unregisterCollageHandler(_handleImportedPhotos);
+    _importService?.unregisterCollageTextHandler(_handlePastedText);
     _cancelArrowRepeat();
+    _cancelApproximateFrameRepeat();
     _mobileCanvasJoystickTimer?.cancel();
     _transformationController.removeListener(_handleTransformChanged);
     _transformationController.dispose();
     _overviewScrollController.dispose();
     _textEditingController.dispose();
     _textFocusNode.dispose();
+    _focusNode.removeListener(_handleCollageFocusChanged);
     _focusNode.dispose();
 
     // Dispose video controllers safely

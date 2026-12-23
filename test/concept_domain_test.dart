@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:photographers_reference_app/src/domain/entities/collage.dart';
 import 'package:photographers_reference_app/src/domain/entities/concept.dart';
 import 'package:photographers_reference_app/src/domain/repositories/in_memory_concept_repository.dart';
 import 'package:photographers_reference_app/src/storage/concept_storage_contract.dart';
@@ -26,6 +27,514 @@ void main() {
       );
 
   group('Concept domain', () {
+    test('keeps independent atomic orders for All, named tab and Shot list',
+        () async {
+      final repository = InMemoryConceptRepository();
+      await repository.saveConcept(concept('concept-1'));
+      await repository.saveTab(ConceptTab(
+        id: 'poses',
+        conceptId: 'concept-1',
+        name: 'Poses',
+        order: 0,
+      ));
+      for (var index = 0; index < 3; index++) {
+        await repository.addReference(ConceptReference(
+          id: 'ref-$index',
+          conceptId: 'concept-1',
+          photoId: 'photo-$index',
+          tabId: index < 2 ? 'poses' : null,
+          order: index,
+        ));
+      }
+      await repository.addTodo(ConceptTodo(
+        id: 'todo-0',
+        conceptId: 'concept-1',
+        referenceId: 'ref-0',
+        order: 0,
+      ));
+      await repository.addTodo(ConceptTodo(
+        id: 'todo-2',
+        conceptId: 'concept-1',
+        referenceId: 'ref-2',
+        order: 1,
+      ));
+
+      await repository.reorderReferences(
+        'concept-1',
+        ConceptTabKey.all,
+        <String>['ref-2', 'ref-0', 'ref-1'],
+      );
+      await repository.reorderReferences(
+        'concept-1',
+        ConceptTabKey.named('poses'),
+        <String>['ref-1', 'ref-0'],
+      );
+      await repository.reorderReferences(
+        'concept-1',
+        ConceptTabKey.todo,
+        <String>['ref-2', 'ref-0'],
+      );
+
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.all,
+        ))
+            .map((value) => value.id),
+        <String>['ref-2', 'ref-0', 'ref-1'],
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.named('poses'),
+        ))
+            .map((value) => value.id),
+        <String>['ref-1', 'ref-0'],
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.todo,
+        ))
+            .map((value) => value.id),
+        <String>['ref-2', 'ref-0'],
+      );
+
+      await expectLater(
+        repository.reorderReferences(
+          'concept-1',
+          ConceptTabKey.all,
+          <String>['ref-0', 'ref-0', 'ref-1'],
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.all,
+        ))
+            .map((value) => value.id),
+        <String>['ref-2', 'ref-0', 'ref-1'],
+      );
+
+      await repository.assignReferenceToTab('ref-1', null);
+      await repository.assignReferenceToTab('ref-2', 'poses');
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.named('poses'),
+        ))
+            .map((value) => value.id),
+        <String>['ref-0', 'ref-2'],
+      );
+      await repository.removeReference('ref-0');
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.all,
+        ))
+            .map((value) => value.id),
+        <String>['ref-2', 'ref-1'],
+      );
+    });
+
+    test('batch transfer prevalidates then appends the ordered block',
+        () async {
+      final repository = InMemoryConceptRepository();
+      await repository.saveConcept(concept('concept-1'));
+      await repository.saveConcept(concept('concept-2'));
+      for (final tab in <ConceptTab>[
+        ConceptTab(
+          id: 'source',
+          conceptId: 'concept-1',
+          name: 'Source',
+          order: 0,
+        ),
+        ConceptTab(
+          id: 'target',
+          conceptId: 'concept-1',
+          name: 'Target',
+          order: 1,
+        ),
+      ]) {
+        await repository.saveTab(tab);
+      }
+      for (var index = 0; index < 4; index++) {
+        await repository.addReference(ConceptReference(
+          id: 'transfer-$index',
+          conceptId: 'concept-1',
+          photoId: 'transfer-photo-$index',
+          tabId: index < 3 ? 'source' : 'target',
+          order: index,
+        ));
+      }
+      await repository.addReference(ConceptReference(
+        id: 'other-concept',
+        conceptId: 'concept-2',
+        photoId: 'other-photo',
+        order: 0,
+      ));
+
+      await expectLater(
+        repository.transferReferencesToTab(
+          'concept-1',
+          ConceptTabKey.named('target'),
+          <String>['transfer-1', 'other-concept'],
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.named('source'),
+        ))
+            .map((value) => value.id),
+        <String>['transfer-0', 'transfer-1', 'transfer-2'],
+      );
+
+      await repository.transferReferencesToTab(
+        'concept-1',
+        ConceptTabKey.named('target'),
+        <String>['transfer-2', 'transfer-0'],
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.named('target'),
+        ))
+            .map((value) => value.id),
+        <String>['transfer-3', 'transfer-2', 'transfer-0'],
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.named('source'),
+        ))
+            .map((value) => value.id),
+        <String>['transfer-1'],
+      );
+
+      await repository.transferReferencesToTab(
+        'concept-1',
+        ConceptTabKey.all,
+        <String>['transfer-2', 'transfer-0'],
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.named('target'),
+        ))
+            .map((value) => value.id),
+        <String>['transfer-3'],
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.all,
+        ))
+            .map((value) => value.id),
+        <String>['transfer-0', 'transfer-1', 'transfer-2', 'transfer-3'],
+      );
+
+      await repository.transferReferencesToTab(
+        'concept-1',
+        ConceptTabKey.todo,
+        <String>['transfer-2', 'transfer-0'],
+      );
+      await repository.transferReferencesToTab(
+        'concept-1',
+        ConceptTabKey.todo,
+        <String>['transfer-1', 'transfer-2'],
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.todo,
+        ))
+            .map((value) => value.id),
+        <String>['transfer-0', 'transfer-1', 'transfer-2'],
+      );
+    });
+
+    test('context Add is additive and Move removes only the visible scope',
+        () async {
+      final repository = InMemoryConceptRepository();
+      await repository.saveConcept(concept('concept-1'));
+      for (final tab in <ConceptTab>[
+        ConceptTab(
+          id: 'source',
+          conceptId: 'concept-1',
+          name: 'Source',
+          order: 0,
+        ),
+        ConceptTab(
+          id: 'target',
+          conceptId: 'concept-1',
+          name: 'Target',
+          order: 1,
+        ),
+        ConceptTab(
+          id: 'third',
+          conceptId: 'concept-1',
+          name: 'Third',
+          order: 2,
+        ),
+      ]) {
+        await repository.saveTab(tab);
+      }
+      for (var index = 0; index < 2; index++) {
+        await repository.addReference(ConceptReference(
+          id: 'context-$index',
+          conceptId: 'concept-1',
+          photoId: 'context-photo-$index',
+          tabId: 'source',
+          order: index,
+        ));
+      }
+
+      await repository.addReferencesToTab(
+        'concept-1',
+        ConceptTabKey.named('target'),
+        <String>['context-1', 'context-0'],
+      );
+      await repository.addReferencesToTab(
+        'concept-1',
+        ConceptTabKey.named('target'),
+        <String>['context-1', 'context-0'],
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.named('source'),
+        ))
+            .map((value) => value.id),
+        <String>['context-0', 'context-1'],
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.named('target'),
+        ))
+            .map((value) => value.id),
+        <String>['context-1', 'context-0'],
+      );
+
+      await repository.addReferencesToTab(
+        'concept-1',
+        ConceptTabKey.named('third'),
+        <String>['context-0'],
+      );
+      await repository.moveReferencesBetweenTabs(
+        'concept-1',
+        ConceptTabKey.named('source'),
+        ConceptTabKey.named('target'),
+        <String>['context-0'],
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.named('source'),
+        ))
+            .map((value) => value.id),
+        <String>['context-1'],
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.named('third'),
+        ))
+            .map((value) => value.id),
+        <String>['context-0'],
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          'concept-1',
+          ConceptTabKey.all,
+        ))
+            .map((value) => value.id),
+        <String>['context-0', 'context-1'],
+      );
+    });
+
+    test('embedded Canvas keeps full state and follows Gallery deletion',
+        () async {
+      final repository = InMemoryConceptRepository();
+      final now = DateTime(2026, 10, 10);
+      final embedded = Collage(
+        id: 'concept-collage:concept-1:all',
+        title: 'Quiet motion · All',
+        backgroundColorValue: 0xFF222222,
+        backgroundTextureId: 'sandpaper',
+        backgroundTextureOpacity: .28,
+        items: <CollageItem>[
+          CollageItem(
+            fileName: 'first.jpg',
+            photoId: 'photo-1',
+            offsetX: 12,
+            offsetY: 24,
+            scale: 1.5,
+            rotation: .2,
+            baseWidth: 300,
+            baseHeight: 200,
+            internalOffsetX: 4,
+            internalOffsetY: 8,
+            brightness: .1,
+            saturation: .2,
+            temp: .3,
+            hue: .4,
+            contrast: .5,
+            opacity: .9,
+            cropRectLeft: .1,
+            cropRectTop: .1,
+            cropRectRight: .9,
+            cropRectBottom: .9,
+            zIndex: 2,
+          ),
+          CollageItem(
+            fileName: 'second.jpg',
+            photoId: 'photo-2',
+            offsetX: 40,
+            offsetY: 50,
+            scale: 1,
+            rotation: 0,
+            baseWidth: 200,
+            baseHeight: 200,
+            internalOffsetX: 0,
+            internalOffsetY: 0,
+            brightness: 0,
+            saturation: 0,
+            temp: 0,
+            hue: 0,
+            contrast: 0,
+            opacity: 1,
+            cropRectLeft: 0,
+            cropRectTop: 0,
+            cropRectRight: 1,
+            cropRectBottom: 1,
+            zIndex: 1,
+          ),
+        ],
+        dateCreated: now,
+        dateUpdated: now,
+        canvasOffsetX: 100,
+        canvasOffsetY: 200,
+        canvasScale: 2,
+        viewZones: <CollageViewZoneEntry>[
+          CollageViewZoneEntry(
+            index: 0,
+            translationX: 10,
+            translationY: 20,
+            scale: 3,
+          ),
+        ],
+        drawingStrokes: <CollageDrawingStroke>[
+          CollageDrawingStroke(
+            id: 'stroke',
+            pointValues: <double>[0, 0, 10, 10],
+            colorValue: 0xFFFFFFFF,
+            width: 3,
+            opacity: 1,
+            isEraser: false,
+            zIndex: 3,
+          ),
+        ],
+        textItems: <CollageTextItem>[
+          CollageTextItem(
+            id: 'text',
+            text: 'Pose',
+            offsetX: 10,
+            offsetY: 20,
+            width: 200,
+            fontSize: 32,
+            colorValue: 0xFFFFFFFF,
+            opacity: 1,
+            fontFamily: 'Arial',
+            bold: true,
+            italic: false,
+            textAlign: CollageTextItem.alignCenter,
+            zIndex: 4,
+          ),
+        ],
+      );
+      await repository.saveConcept(Concept(
+        id: 'concept-1',
+        title: 'Quiet motion',
+        createdAt: now,
+        updatedAt: now,
+        canvasCollages: <String, Collage>{ConceptTabKey.all: embedded},
+      ));
+      await repository.addReference(reference());
+      await repository.addReference(reference(
+        id: 'ref-2',
+        photoId: 'photo-2',
+      ));
+
+      await repository.removeReference('ref-1');
+
+      final saved = (await repository.getConcept('concept-1'))!
+          .canvasCollages[ConceptTabKey.all]!;
+      expect(saved.items.map((item) => item.photoId), <String?>['photo-2']);
+      expect(saved.backgroundColorValue, 0xFF222222);
+      expect(saved.backgroundTextureId, 'sandpaper');
+      expect(saved.backgroundTextureOpacity, .28);
+      expect(saved.canvasOffsetX, 100);
+      expect(saved.canvasOffsetY, 200);
+      expect(saved.canvasScale, 2);
+      expect(saved.viewZones, hasLength(1));
+      expect(saved.drawingStrokes?.single.id, 'stroke');
+      expect(saved.textItems?.single.text, 'Pose');
+    });
+
+    test(
+        'memo templates materialize with fresh IDs and checklist copies are local',
+        () async {
+      final repository = InMemoryConceptRepository();
+      await repository.saveConcept(concept('concept-1'));
+      await repository.saveConcept(concept('concept-2'));
+      final now = DateTime.utc(2026, 10, 10);
+      await repository.saveMemoTemplate(MemoTemplate(
+        id: 'template-1',
+        title: '  Home  ',
+        body: ShootMemo(blocks: <ShootMemoBlock>[
+          ShootMemoBlock.paragraph(id: 'template-block', text: 'Plan'),
+          ShootMemoBlock.list(id: 'template-list', text: 'Reference clothes'),
+        ]),
+        createdAt: now,
+        updatedAt: now,
+      ));
+      await repository.insertMemoTemplates('concept-1', <String>['template-1']);
+      final inserted = await repository.getConceptMemo('concept-1');
+      expect(inserted.blocks.map((block) => block.text),
+          <String>['Home', 'Plan', 'Reference clothes']);
+      expect(inserted.blocks.first.bold, isTrue);
+      expect(inserted.blocks.map((block) => block.id).toSet(), hasLength(3));
+      expect((await repository.getConceptMemo('concept-2')).blocks, isEmpty);
+
+      await repository.saveChecklistTemplate(ChecklistTemplate(
+        id: 'check-1',
+        text: 'Confirm clothes',
+        createdAt: now,
+        updatedAt: now,
+      ));
+      await repository.insertChecklistTemplates(
+          'concept-1', <String>['check-1', 'check-1']);
+      final items = await repository.getConceptChecklist('concept-1');
+      expect(items, hasLength(1));
+      expect(items.single.isDone, isFalse);
+      expect(items.single.order, 0);
+      await repository.saveConceptChecklistItem(ConceptChecklistItem(
+        id: items.single.id,
+        conceptId: 'concept-1',
+        text: items.single.text,
+        order: 0,
+        isDone: true,
+        completedAt: now,
+      ));
+      expect((await repository.getConceptChecklist('concept-1')).single.isDone,
+          isTrue);
+      expect(await repository.getConceptChecklist('concept-2'), isEmpty);
+    });
+
     test('named tabs own a reference, while All remains virtual', () async {
       final repository = InMemoryConceptRepository();
       await repository.saveConcept(concept('concept-1'));

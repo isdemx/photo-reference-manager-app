@@ -166,13 +166,14 @@ class CollageItemAdapter extends TypeAdapter<CollageItem> {
       contrast: (fields[21] as num?)?.toDouble() ?? 1.0,
       opacity: (fields[22] as num?)?.toDouble() ?? 1.0,
       flipX: fields[23] as bool? ?? false,
+      photoId: fields[24] as String?,
     );
   }
 
   @override
   void write(BinaryWriter writer, CollageItem obj) {
     writer
-      ..writeByte(24)
+      ..writeByte(25)
       ..writeByte(0)
       ..write(obj.fileName)
       ..writeByte(1)
@@ -220,7 +221,9 @@ class CollageItemAdapter extends TypeAdapter<CollageItem> {
       ..writeByte(22)
       ..write(obj.opacity)
       ..writeByte(23)
-      ..write(obj.flipX);
+      ..write(obj.flipX)
+      ..writeByte(24)
+      ..write(obj.photoId);
   }
 
   @override
@@ -259,13 +262,15 @@ class CollageAdapter extends TypeAdapter<Collage> {
       viewZones: (fields[11] as List?)?.cast<CollageViewZoneEntry>(),
       drawingStrokes: (fields[12] as List?)?.cast<CollageDrawingStroke>(),
       textItems: (fields[13] as List?)?.cast<CollageTextItem>(),
+      backgroundTextureId: fields[14] as String?,
+      backgroundTextureOpacity: fields[15] as double?,
     );
   }
 
   @override
   void write(BinaryWriter writer, Collage obj) {
     writer
-      ..writeByte(14)
+      ..writeByte(16)
       ..writeByte(0)
       ..write(obj.id)
       ..writeByte(1)
@@ -293,7 +298,11 @@ class CollageAdapter extends TypeAdapter<Collage> {
       ..writeByte(12)
       ..write(obj.drawingStrokes)
       ..writeByte(13)
-      ..write(obj.textItems);
+      ..write(obj.textItems)
+      ..writeByte(14)
+      ..write(obj.backgroundTextureId)
+      ..writeByte(15)
+      ..write(obj.backgroundTextureOpacity);
   }
 
   @override

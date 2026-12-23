@@ -1,7 +1,9 @@
 import 'dart:async';
 
+import 'package:photographers_reference_app/src/domain/entities/collage.dart';
 import 'package:photographers_reference_app/src/domain/entities/concept.dart';
 import 'package:photographers_reference_app/src/domain/repositories/concept_repository.dart';
+import 'package:uuid/uuid.dart';
 
 /// Reference implementation of the C02 aggregate rules.
 ///
@@ -16,6 +18,14 @@ class InMemoryConceptRepository implements ConceptRepository {
   final Map<String, CanvasDocument> _documents = <String, CanvasDocument>{};
   final Map<String, CanvasInstance> _instances = <String, CanvasInstance>{};
   final Map<String, ManagedMediaAsset> _assets = <String, ManagedMediaAsset>{};
+  final Map<String, MemoTemplate> _memoTemplates = <String, MemoTemplate>{};
+  final Map<String, ChecklistTemplate> _checklistTemplates =
+      <String, ChecklistTemplate>{};
+  final Map<String, ShootMemo> _conceptMemos = <String, ShootMemo>{};
+  final Map<String, ConceptChecklistItem> _checklistItems =
+      <String, ConceptChecklistItem>{};
+  final Map<String, StreamController<ShootMemo>> _conceptMemoChanges =
+      <String, StreamController<ShootMemo>>{};
   final Set<String> _knownAvailablePhotoIds = <String>{};
   final Set<String> _unavailablePhotoIds = <String>{};
   ShootMemo _memo = ShootMemo(blocks: const <ShootMemoBlock>[]);
@@ -44,6 +54,9 @@ class InMemoryConceptRepository implements ConceptRepository {
   @override
   Future<void> deleteConcept(String conceptId) async {
     _requireConcept(conceptId);
+    final memoAssetIds = _memoAssetIds(
+      _conceptMemos[conceptId] ?? ShootMemo(blocks: const []),
+    );
     final documentIds = _documents.values
         .where((document) => document.conceptId == conceptId)
         .map((document) => document.id)
@@ -51,6 +64,8 @@ class InMemoryConceptRepository implements ConceptRepository {
     _references.removeWhere((_, reference) => reference.conceptId == conceptId);
     _tabs.removeWhere((_, tab) => tab.conceptId == conceptId);
     _todos.removeWhere((_, todo) => todo.conceptId == conceptId);
+    _conceptMemos.remove(conceptId);
+    _checklistItems.removeWhere((_, item) => item.conceptId == conceptId);
     _documents.removeWhere((_, document) => document.conceptId == conceptId);
     _instances.removeWhere(
         (_, instance) => documentIds.contains(instance.documentId));
@@ -60,6 +75,7 @@ class InMemoryConceptRepository implements ConceptRepository {
           asset.ownerId == conceptId,
     );
     _concepts.remove(conceptId);
+    await _cleanupUnusedMemoAssets(memoAssetIds);
   }
 
   @override
@@ -171,6 +187,253 @@ class InMemoryConceptRepository implements ConceptRepository {
   }
 
   @override
+  Future<List<ConceptReference>> getReferencesForTab(
+    String conceptId,
+    String tabKey,
+  ) async {
+    _requireConcept(conceptId);
+    if (tabKey == ConceptTabKey.all) return getReferences(conceptId);
+    if (tabKey == ConceptTabKey.todo) {
+      final byId = <String, ConceptReference>{
+        for (final reference in _references.values)
+          if (reference.conceptId == conceptId) reference.id: reference,
+      };
+      final ordered = await getTodos(conceptId);
+      return <ConceptReference>[
+        for (final todo in ordered)
+          if (byId[todo.referenceId] case final reference?) reference,
+      ];
+    }
+    final tabId = _requireNamedTabKey(conceptId, tabKey);
+    return _references.values
+        .where((reference) =>
+            reference.conceptId == conceptId &&
+            reference.belongsToNamedTab(tabId))
+        .toList()
+      ..sort(
+          (a, b) => a.namedTabOrder(tabId).compareTo(b.namedTabOrder(tabId)));
+  }
+
+  @override
+  Future<void> reorderReferences(
+    String conceptId,
+    String tabKey,
+    List<String> orderedReferenceIds,
+  ) async {
+    final current = await getReferencesForTab(conceptId, tabKey);
+    _validateCompleteReferenceOrder(current, orderedReferenceIds);
+    if (tabKey == ConceptTabKey.todo) {
+      final todoByReferenceId = <String, ConceptTodo>{
+        for (final todo in _todos.values)
+          if (todo.conceptId == conceptId) todo.referenceId: todo,
+      };
+      for (var index = 0; index < orderedReferenceIds.length; index++) {
+        final todo = todoByReferenceId[orderedReferenceIds[index]]!;
+        _todos[todo.id] = todo.copyWith(order: index);
+      }
+      return;
+    }
+    for (var index = 0; index < orderedReferenceIds.length; index++) {
+      final reference = _references[orderedReferenceIds[index]]!;
+      _references[reference.id] = tabKey == ConceptTabKey.all
+          ? reference.copyWith(order: index)
+          : reference.copyWith(namedTabOrders: <String, int>{
+              ...reference.namedTabOrders,
+              _requireNamedTabKey(conceptId, tabKey): index,
+            });
+    }
+  }
+
+  @override
+  Future<void> addReferencesToTab(
+    String conceptId,
+    String targetTabKey,
+    List<String> orderedReferenceIds,
+  ) async {
+    final adding = _requireTransferReferences(conceptId, orderedReferenceIds);
+    if (targetTabKey == ConceptTabKey.all || adding.isEmpty) return;
+    if (targetTabKey == ConceptTabKey.todo) {
+      final existing = await getTodos(conceptId);
+      final existingIds = existing.map((todo) => todo.referenceId).toSet();
+      var order = existing.length;
+      for (final reference in adding) {
+        if (!existingIds.add(reference.id)) continue;
+        final id = const Uuid().v4();
+        _todos[id] = ConceptTodo(
+          id: id,
+          conceptId: conceptId,
+          referenceId: reference.id,
+          order: order++,
+        );
+      }
+      return;
+    }
+    final tabId = _requireNamedTabKey(conceptId, targetTabKey);
+    final current = await getReferencesForTab(conceptId, targetTabKey);
+    var order = current.length;
+    for (final reference in adding) {
+      if (reference.belongsToNamedTab(tabId)) continue;
+      _references[reference.id] = reference.copyWith(
+        namedTabOrders: <String, int>{
+          ...reference.namedTabOrders,
+          tabId: order++,
+        },
+      );
+    }
+  }
+
+  @override
+  Future<void> moveReferencesBetweenTabs(
+    String conceptId,
+    String sourceTabKey,
+    String targetTabKey,
+    List<String> orderedReferenceIds,
+  ) async {
+    if (sourceTabKey == targetTabKey) return;
+    await addReferencesToTab(conceptId, targetTabKey, orderedReferenceIds);
+    if (sourceTabKey == ConceptTabKey.all) return;
+    final selected = orderedReferenceIds.toSet();
+    if (sourceTabKey == ConceptTabKey.todo) {
+      _todos.removeWhere((_, todo) =>
+          todo.conceptId == conceptId && selected.contains(todo.referenceId));
+      await _normalizeTodos(conceptId);
+      return;
+    }
+    final sourceTabId = _requireNamedTabKey(conceptId, sourceTabKey);
+    for (final reference in _references.values.toList()) {
+      if (!selected.contains(reference.id) ||
+          !reference.belongsToNamedTab(sourceTabId)) {
+        continue;
+      }
+      final memberships = Map<String, int>.of(reference.namedTabOrders)
+        ..remove(sourceTabId);
+      _references[reference.id] = reference.copyWith(
+        clearTabId: reference.tabId == sourceTabId,
+        namedTabOrders: memberships,
+      );
+    }
+    await _normalizeNamedTab(conceptId, sourceTabId);
+  }
+
+  @override
+  Future<void> transferReferencesToTab(
+    String conceptId,
+    String targetTabKey,
+    List<String> orderedReferenceIds,
+  ) async {
+    final moving = _requireTransferReferences(conceptId, orderedReferenceIds);
+    if (targetTabKey == ConceptTabKey.all) {
+      final movingIds = orderedReferenceIds.toSet();
+      final sourceTabIds =
+          moving.expand((reference) => reference.namedTabOrders.keys).toSet();
+      final staged = <String, ConceptReference>{
+        for (final reference in moving)
+          reference.id: reference.copyWith(
+            clearTabId: true,
+            namedTabOrders: const <String, int>{},
+          ),
+      };
+      for (final sourceTabId in sourceTabIds) {
+        final retained = _references.values
+            .where((reference) =>
+                reference.conceptId == conceptId &&
+                reference.belongsToNamedTab(sourceTabId) &&
+                !movingIds.contains(reference.id))
+            .toList()
+          ..sort((a, b) => a
+              .namedTabOrder(sourceTabId)
+              .compareTo(b.namedTabOrder(sourceTabId)));
+        for (var index = 0; index < retained.length; index++) {
+          staged[retained[index].id] = retained[index].copyWith(
+            namedTabOrders: <String, int>{
+              ...retained[index].namedTabOrders,
+              sourceTabId: index,
+            },
+          );
+        }
+      }
+      _references.addAll(staged);
+      return;
+    }
+    if (targetTabKey == ConceptTabKey.todo) {
+      if (moving.isEmpty) return;
+      final selected = orderedReferenceIds.toSet();
+      final existing = _todos.values
+          .where((todo) => todo.conceptId == conceptId)
+          .toList()
+        ..sort((a, b) => a.order.compareTo(b.order));
+      final retained = existing
+          .where((todo) => !selected.contains(todo.referenceId))
+          .toList();
+      final byReferenceId = <String, ConceptTodo>{
+        for (final todo in existing) todo.referenceId: todo,
+      };
+      final ordered = <ConceptTodo>[
+        ...retained,
+        for (final reference in moving)
+          byReferenceId[reference.id] ??
+              ConceptTodo(
+                id: const Uuid().v4(),
+                conceptId: conceptId,
+                referenceId: reference.id,
+                order: 0,
+              ),
+      ];
+      _todos.addAll(<String, ConceptTodo>{
+        for (var index = 0; index < ordered.length; index++)
+          ordered[index].id: ordered[index].copyWith(order: index),
+      });
+      return;
+    }
+
+    final targetTabId = _requireNamedTabKey(conceptId, targetTabKey);
+    if (moving.isEmpty) return;
+    final movingIds = orderedReferenceIds.toSet();
+    final sourceTabIds = moving
+        .expand((reference) => reference.namedTabOrders.keys)
+        .where((tabId) => tabId != targetTabId)
+        .toSet();
+    final target = _references.values
+        .where((reference) =>
+            reference.conceptId == conceptId &&
+            reference.belongsToNamedTab(targetTabId) &&
+            !movingIds.contains(reference.id))
+        .toList()
+      ..sort((a, b) =>
+          a.namedTabOrder(targetTabId).compareTo(b.namedTabOrder(targetTabId)));
+    final staged = <String, ConceptReference>{};
+    final nextTarget = <ConceptReference>[...target, ...moving];
+    for (var index = 0; index < nextTarget.length; index++) {
+      final reference = nextTarget[index];
+      staged[reference.id] = reference.copyWith(
+        tabId: targetTabId,
+        tabOrder: index,
+        namedTabOrders: <String, int>{targetTabId: index},
+      );
+    }
+    for (final sourceTabId in sourceTabIds) {
+      final retained = _references.values
+          .where((reference) =>
+              reference.conceptId == conceptId &&
+              reference.belongsToNamedTab(sourceTabId) &&
+              !movingIds.contains(reference.id))
+          .toList()
+        ..sort((a, b) => a
+            .namedTabOrder(sourceTabId)
+            .compareTo(b.namedTabOrder(sourceTabId)));
+      for (var index = 0; index < retained.length; index++) {
+        staged[retained[index].id] = retained[index].copyWith(
+          namedTabOrders: <String, int>{
+            ...retained[index].namedTabOrders,
+            sourceTabId: index,
+          },
+        );
+      }
+    }
+    _references.addAll(staged);
+  }
+
+  @override
   Future<void> updateReference(ConceptReference reference) async {
     final old = _references[reference.id];
     if (old == null) throw StateError('Unknown Concept reference');
@@ -185,7 +448,8 @@ class InMemoryConceptRepository implements ConceptRepository {
 
   @override
   Future<void> removeReference(String referenceId) async {
-    _requireReference(referenceId);
+    final reference = _requireReference(referenceId);
+    _removePhotoFromEmbeddedCanvases(reference.conceptId, reference.photoId);
     _references.remove(referenceId);
     _todos.removeWhere((_, todo) => todo.referenceId == referenceId);
     final instanceIds = _instances.values
@@ -193,16 +457,75 @@ class InMemoryConceptRepository implements ConceptRepository {
         .map((instance) => instance.id)
         .toSet();
     _instances.removeWhere((id, _) => instanceIds.contains(id));
+    await _normalizeAll(reference.conceptId);
+    await _normalizeNamedTab(reference.conceptId, reference.tabId);
+    await _normalizeTodos(reference.conceptId);
+  }
+
+  void _removePhotoFromEmbeddedCanvases(String conceptId, String photoId) {
+    final concept = _requireConcept(conceptId);
+    var changed = false;
+    final canvases = <String, Collage>{};
+    for (final entry in concept.canvasCollages.entries) {
+      final retained = entry.value.items
+          .where((item) => item.photoId != photoId)
+          .toList(growable: false);
+      changed |= retained.length != entry.value.items.length;
+      final source = entry.value;
+      canvases[entry.key] = Collage(
+        id: source.id,
+        title: source.title,
+        backgroundColorValue: source.backgroundColorValue,
+        backgroundTextureId: source.backgroundTextureId,
+        backgroundTextureOpacity: source.backgroundTextureOpacity,
+        items: retained,
+        dateCreated: source.dateCreated,
+        dateUpdated: DateTime.now(),
+        previewPath: source.previewPath,
+        isPrivate: source.isPrivate,
+        canvasOffsetX: source.canvasOffsetX,
+        canvasOffsetY: source.canvasOffsetY,
+        canvasScale: source.canvasScale,
+        viewZones: source.viewZones,
+        drawingStrokes: source.drawingStrokes,
+        textItems: source.textItems,
+      );
+    }
+    if (changed) {
+      _concepts[conceptId] = concept.copyWith(
+        canvasCollages: canvases,
+        updatedAt: DateTime.now(),
+      );
+    }
   }
 
   @override
   Future<void> assignReferenceToTab(String referenceId, String? tabId) async {
     final reference = _requireReference(referenceId);
     _validateReferenceTab(reference.conceptId, tabId);
+    if (tabId != null &&
+        reference.namedTabOrders.length == 1 &&
+        reference.belongsToNamedTab(tabId)) {
+      return;
+    }
+    if (tabId == null && reference.namedTabOrders.isEmpty) return;
+    final destination = _references.values.where((candidate) =>
+        candidate.conceptId == reference.conceptId &&
+        tabId != null &&
+        candidate.belongsToNamedTab(tabId) &&
+        candidate.id != referenceId);
+    final nextTabOrder = tabId == null || destination.isEmpty
+        ? (tabId == null ? reference.tabOrder : 0)
+        : destination
+                .map((candidate) => candidate.tabOrder)
+                .reduce((a, b) => a > b ? a : b) +
+            1;
     _references[referenceId] = reference.copyWith(
       tabId: tabId,
       clearTabId: tabId == null,
+      tabOrder: nextTabOrder,
     );
+    await _normalizeNamedTab(reference.conceptId, reference.tabId);
   }
 
   @override
@@ -235,6 +558,7 @@ class InMemoryConceptRepository implements ConceptRepository {
       photoId: photoId,
       tabId: reference.tabId,
       order: reference.order,
+      tabOrder: reference.tabOrder,
       frame: reference.frame,
       note: reference.note,
     );
@@ -259,6 +583,7 @@ class InMemoryConceptRepository implements ConceptRepository {
       photoId: photoId,
       tabId: reference.tabId,
       order: reference.order,
+      tabOrder: reference.tabOrder,
       frame: reference.frame,
       note: reference.note,
     );
@@ -286,9 +611,13 @@ class InMemoryConceptRepository implements ConceptRepository {
     if (tab == null) throw StateError('Unknown named tab');
     _tabs.remove(tabId);
     for (final reference in _references.values.toList()) {
-      if (reference.tabId == tabId) {
-        _references[reference.id] = reference.copyWith(clearTabId: true);
-      }
+      if (!reference.belongsToNamedTab(tabId)) continue;
+      final memberships = Map<String, int>.of(reference.namedTabOrders)
+        ..remove(tabId);
+      _references[reference.id] = reference.copyWith(
+        clearTabId: reference.tabId == tabId,
+        namedTabOrders: memberships,
+      );
     }
     final key = ConceptTabKey.named(tabId);
     final documentIds = _documents.values
@@ -497,8 +826,12 @@ class InMemoryConceptRepository implements ConceptRepository {
   Future<void> saveManagedMediaAsset(ManagedMediaAsset asset) async {
     if (asset.owner == ManagedMediaOwner.conceptCover) {
       _requireConcept(asset.ownerId);
+    } else if (asset.ownerId.startsWith('concept_')) {
+      _requireScopedMemoOwnerId(asset.ownerId, 'concept_');
+    } else if (asset.ownerId.startsWith('template_')) {
+      _requireScopedMemoOwnerId(asset.ownerId, 'template_');
     } else if (asset.ownerId != ManagedMediaAsset.globalShootMemoOwnerId) {
-      throw ArgumentError('Shoot memo assets must use the global owner ID');
+      throw ArgumentError('Unsupported Shoot memo asset owner ID');
     }
     final existing = _assets[asset.id];
     if (existing != null &&
@@ -535,6 +868,231 @@ class InMemoryConceptRepository implements ConceptRepository {
       }),
     );
     _memoChanges.add(_memo);
+    for (final entry in _memoTemplates.entries.toList()) {
+      _memoTemplates[entry.key] = MemoTemplate(
+        id: entry.value.id,
+        title: entry.value.title,
+        body: _withoutManagedAsset(entry.value.body, assetId),
+        createdAt: entry.value.createdAt,
+        updatedAt: entry.value.updatedAt,
+      );
+    }
+    for (final entry in _conceptMemos.entries.toList()) {
+      _conceptMemos[entry.key] = _withoutManagedAsset(entry.value, assetId);
+    }
+  }
+
+  @override
+  Future<List<MemoTemplate>> getMemoTemplates() async =>
+      _memoTemplates.values.toList();
+
+  @override
+  Future<void> saveMemoTemplate(MemoTemplate template) async {
+    _validateMemoMedia(template.body, 'template_${template.id}');
+    final old = _memoTemplates[template.id];
+    _memoTemplates[template.id] = MemoTemplate(
+      id: template.id,
+      title: template.title.trim(),
+      body: _cleanMemo(template.body),
+      createdAt: template.createdAt,
+      updatedAt: template.updatedAt,
+    );
+    if (old != null) await _cleanupUnusedMemoAssets(_memoAssetIds(old.body));
+  }
+
+  @override
+  Future<void> deleteMemoTemplate(String templateId) async {
+    final template = _memoTemplates.remove(templateId);
+    if (template != null) {
+      await _cleanupUnusedMemoAssets(_memoAssetIds(template.body));
+    }
+  }
+
+  @override
+  Future<ShootMemo> getConceptMemo(String conceptId) async {
+    _requireConcept(conceptId);
+    return _conceptMemos[conceptId] ?? ShootMemo(blocks: const []);
+  }
+
+  @override
+  Stream<ShootMemo> watchConceptMemo(String conceptId) {
+    _requireConcept(conceptId);
+    final changes = _conceptMemoChanges.putIfAbsent(
+      conceptId,
+      () => StreamController<ShootMemo>.broadcast(),
+    );
+    late StreamController<ShootMemo> controller;
+    StreamSubscription<ShootMemo>? subscription;
+    controller = StreamController<ShootMemo>(
+      onListen: () {
+        subscription =
+            changes.stream.listen(controller.add, onError: controller.addError);
+        controller.add(_conceptMemos[conceptId] ?? ShootMemo(blocks: const []));
+      },
+      onCancel: () => subscription?.cancel(),
+    );
+    return controller.stream;
+  }
+
+  @override
+  Future<void> saveConceptMemo(String conceptId, ShootMemo memo) async {
+    _requireConcept(conceptId);
+    _validateMemoMedia(memo, 'concept_$conceptId');
+    final old = _conceptMemos[conceptId];
+    _conceptMemos[conceptId] = _cleanMemo(memo);
+    _conceptMemoChanges[conceptId]?.add(_conceptMemos[conceptId]!);
+    if (old != null) await _cleanupUnusedMemoAssets(_memoAssetIds(old));
+  }
+
+  @override
+  Future<void> insertMemoTemplates(
+      String conceptId, List<String> templateIds) async {
+    _requireConcept(conceptId);
+    final blocks = (await getConceptMemo(conceptId)).blocks.toList();
+    const uuid = Uuid();
+    for (final id in templateIds) {
+      final template = _memoTemplates[id];
+      if (template == null) throw StateError('Unknown memo template');
+      blocks.add(ShootMemoBlock.paragraph(
+        id: uuid.v4(),
+        text: template.title.trim(),
+        bold: true,
+      ));
+      for (final block in template.body.blocks) {
+        if (block.type != ShootMemoBlockType.image &&
+            block.text.trim().isEmpty) {
+          continue;
+        }
+        blocks.add(_copyMemoBlock(block, uuid.v4()));
+      }
+    }
+    await saveConceptMemo(conceptId, ShootMemo(blocks: blocks));
+  }
+
+  @override
+  Future<List<ChecklistTemplate>> getChecklistTemplates() async =>
+      _checklistTemplates.values.toList();
+
+  @override
+  Future<void> saveChecklistTemplate(ChecklistTemplate template) async {
+    _checklistTemplates[template.id] = ChecklistTemplate(
+      id: template.id,
+      text: template.text.trim(),
+      createdAt: template.createdAt,
+      updatedAt: template.updatedAt,
+    );
+  }
+
+  @override
+  Future<void> deleteChecklistTemplate(String templateId) async {
+    _checklistTemplates.remove(templateId);
+  }
+
+  @override
+  Future<List<ConceptChecklistItem>> getConceptChecklist(
+      String conceptId) async {
+    _requireConcept(conceptId);
+    final result = _checklistItems.values
+        .where((item) => item.conceptId == conceptId)
+        .toList();
+    result.sort((a, b) => a.order.compareTo(b.order));
+    return result;
+  }
+
+  @override
+  Future<void> saveConceptChecklistItem(ConceptChecklistItem item) async {
+    _requireConcept(item.conceptId);
+    final old = _checklistItems[item.id];
+    if (old != null && old.conceptId != item.conceptId) {
+      throw ArgumentError('Checklist item cannot change Concept');
+    }
+    _checklistItems[item.id] = item;
+  }
+
+  @override
+  Future<void> deleteConceptChecklistItem(String itemId) async {
+    _checklistItems.remove(itemId);
+  }
+
+  @override
+  Future<void> insertChecklistTemplates(
+      String conceptId, List<String> templateIds) async {
+    _requireConcept(conceptId);
+    final existing = await getConceptChecklist(conceptId);
+    final templates = <ChecklistTemplate>[];
+    final seen = <String>{};
+    for (final id in templateIds) {
+      if (!seen.add(id)) continue;
+      final template = _checklistTemplates[id];
+      if (template == null) throw StateError('Unknown checklist template');
+      templates.add(template);
+    }
+    const uuid = Uuid();
+    var order = existing.length;
+    for (final template in templates) {
+      await saveConceptChecklistItem(ConceptChecklistItem(
+        id: uuid.v4(),
+        conceptId: conceptId,
+        text: template.text.trim(),
+        order: order++,
+      ));
+    }
+  }
+
+  Set<String> _memoAssetIds(ShootMemo value) => value.blocks
+      .map((block) => block.imageSource)
+      .whereType<MemoImageSource>()
+      .where((source) => source.type == MemoImageSourceType.managedMedia)
+      .map((source) => source.sourceId)
+      .toSet();
+
+  void _validateMemoMedia(ShootMemo value, String expectedOwnerId) {
+    for (final assetId in _memoAssetIds(value)) {
+      final asset = _assets[assetId];
+      if (asset == null ||
+          asset.owner != ManagedMediaOwner.shootMemo ||
+          asset.ownerId.isEmpty) {
+        throw ArgumentError('Memo image must reference available memo media');
+      }
+    }
+  }
+
+  void _requireScopedMemoOwnerId(String value, String prefix) {
+    final id = value.substring(prefix.length).trim();
+    if (id.isEmpty || id.contains('/') || id.contains('\\')) {
+      throw ArgumentError.value(value, 'ownerId', 'Invalid scoped memo owner');
+    }
+  }
+
+  Future<void> _cleanupUnusedMemoAssets(Set<String> candidates) async {
+    for (final id in candidates) {
+      final used = _memoAssetIds(_memo).contains(id) ||
+          _memoTemplates.values
+              .any((value) => _memoAssetIds(value.body).contains(id)) ||
+          _conceptMemos.values
+              .any((value) => _memoAssetIds(value).contains(id));
+      if (!used) _assets.remove(id);
+    }
+  }
+
+  ShootMemo _cleanMemo(ShootMemo memo) => ShootMemo(
+      blocks: memo.blocks.where((block) =>
+          block.type == ShootMemoBlockType.image ||
+          block.text.trim().isNotEmpty));
+
+  ShootMemo _withoutManagedAsset(ShootMemo memo, String assetId) => ShootMemo(
+      blocks: memo.blocks.where((block) =>
+          block.imageSource?.sourceId != assetId ||
+          block.imageSource?.type != MemoImageSourceType.managedMedia));
+
+  ShootMemoBlock _copyMemoBlock(ShootMemoBlock block, String id) {
+    if (block.type == ShootMemoBlockType.image) {
+      return ShootMemoBlock.image(id: id, imageSource: block.imageSource!);
+    }
+    if (block.type == ShootMemoBlockType.list) {
+      return ShootMemoBlock.list(id: id, text: block.text, bold: block.bold);
+    }
+    return ShootMemoBlock.paragraph(id: id, text: block.text, bold: block.bold);
   }
 
   Concept _requireConcept(String id) {
@@ -554,6 +1112,88 @@ class InMemoryConceptRepository implements ConceptRepository {
     final tab = _tabs[tabId];
     if (tab == null || tab.conceptId != conceptId) {
       throw ArgumentError('Named tab must belong to the Concept');
+    }
+  }
+
+  String _requireNamedTabKey(String conceptId, String tabKey) {
+    if (!tabKey.startsWith('tab:') || tabKey.length == 4) {
+      throw ArgumentError.value(tabKey, 'tabKey', 'Unknown Concept tab key');
+    }
+    final tabId = tabKey.substring(4);
+    _validateReferenceTab(conceptId, tabId);
+    return tabId;
+  }
+
+  void _validateCompleteReferenceOrder(
+    List<ConceptReference> current,
+    List<String> orderedReferenceIds,
+  ) {
+    final expected = current.map((reference) => reference.id).toSet();
+    final supplied = orderedReferenceIds.toSet();
+    if (supplied.length != orderedReferenceIds.length ||
+        supplied.length != expected.length ||
+        !supplied.containsAll(expected)) {
+      throw ArgumentError(
+        'orderedReferenceIds must be a complete duplicate-free tab order',
+      );
+    }
+  }
+
+  List<ConceptReference> _requireTransferReferences(
+    String conceptId,
+    List<String> orderedReferenceIds,
+  ) {
+    _requireConcept(conceptId);
+    if (orderedReferenceIds.toSet().length != orderedReferenceIds.length) {
+      throw ArgumentError('Transfer reference IDs must be unique');
+    }
+    return <ConceptReference>[
+      for (final id in orderedReferenceIds)
+        _requireReference(id).conceptId == conceptId
+            ? _requireReference(id)
+            : throw ArgumentError('Transferred reference belongs elsewhere'),
+    ];
+  }
+
+  Future<void> _normalizeNamedTab(String conceptId, String? tabId) async {
+    if (tabId == null) return;
+    final references = _references.values
+        .where((reference) =>
+            reference.conceptId == conceptId &&
+            reference.belongsToNamedTab(tabId))
+        .toList()
+      ..sort(
+          (a, b) => a.namedTabOrder(tabId).compareTo(b.namedTabOrder(tabId)));
+    for (var index = 0; index < references.length; index++) {
+      final reference = references[index];
+      _references[reference.id] = reference.copyWith(
+        namedTabOrders: <String, int>{
+          ...reference.namedTabOrders,
+          tabId: index,
+        },
+      );
+    }
+  }
+
+  Future<void> _normalizeAll(String conceptId) async {
+    final references = _references.values
+        .where((reference) => reference.conceptId == conceptId)
+        .toList()
+      ..sort((a, b) => a.order.compareTo(b.order));
+    for (var index = 0; index < references.length; index++) {
+      final reference = references[index];
+      _references[reference.id] = reference.copyWith(order: index);
+    }
+  }
+
+  Future<void> _normalizeTodos(String conceptId) async {
+    final todos = _todos.values
+        .where((todo) => todo.conceptId == conceptId)
+        .toList()
+      ..sort((a, b) => a.order.compareTo(b.order));
+    for (var index = 0; index < todos.length; index++) {
+      final todo = todos[index];
+      _todos[todo.id] = todo.copyWith(order: index);
     }
   }
 
@@ -581,7 +1221,7 @@ class InMemoryConceptRepository implements ConceptRepository {
       return;
     }
     final tabId = document.tabKey.substring(4);
-    if (reference.tabId != tabId) {
+    if (!reference.belongsToNamedTab(tabId)) {
       throw ArgumentError('Named-tab canvas source must belong to that tab');
     }
   }

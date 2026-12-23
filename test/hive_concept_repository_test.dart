@@ -33,6 +33,201 @@ void main() {
       if (await root.exists()) await root.delete(recursive: true);
     });
 
+    test('v1 global memo migration is repeatable and keeps legacy data',
+        () async {
+      final concept = _concept('legacy-concept');
+      await Hive.box<Concept>(ConceptHiveBoxes.concepts)
+          .put(concept.id, concept);
+      final legacy = ShootMemo(blocks: <ShootMemoBlock>[
+        ShootMemoBlock.paragraph(id: 'legacy-p', text: 'Legacy text'),
+        ShootMemoBlock.list(id: 'legacy-list', text: 'Legacy list'),
+      ]);
+      final memos = Hive.box<ShootMemo>(ConceptHiveBoxes.shootMemo);
+      await memos.put('global', legacy);
+      final metadata = Hive.box<dynamic>(ConceptHiveBoxes.cameraPreferences);
+      await metadata.put('concept_storage_schema_version', 1);
+
+      await openConceptHiveBoxes();
+      await openConceptHiveBoxes();
+
+      final templates = Hive.box<MemoTemplate>(ConceptHiveBoxes.memoTemplates);
+      expect(templates.get('legacy-general-shoot-memo')?.title,
+          'General shoot memo');
+      expect((await _repository(documents).getConceptMemo(concept.id)).blocks,
+          hasLength(2));
+      expect(memos.get('global')?.blocks.first.id, 'legacy-p');
+      expect(metadata.get('concept_storage_schema_version'), 2);
+    });
+
+    test('template and Concept checklist adapters survive a Hive restart',
+        () async {
+      final repo = _repository(documents);
+      final concept = _concept('persisted-memo-concept');
+      await repo.saveConcept(concept);
+      final now = DateTime.utc(2026, 10, 10);
+      await repo.saveMemoTemplate(MemoTemplate(
+        id: 'memo-template-persist',
+        title: 'Title',
+        body: ShootMemo(blocks: <ShootMemoBlock>[
+          ShootMemoBlock.paragraph(id: 'source', text: 'Body'),
+        ]),
+        createdAt: now,
+        updatedAt: now,
+      ));
+      await repo.saveChecklistTemplate(ChecklistTemplate(
+        id: 'check-template-persist',
+        text: 'Prepare props',
+        createdAt: now,
+        updatedAt: now,
+      ));
+      await repo
+          .insertMemoTemplates(concept.id, <String>['memo-template-persist']);
+      await repo.insertChecklistTemplates(
+          concept.id, <String>['check-template-persist']);
+      await _flushConceptBoxes();
+      await Hive.close();
+
+      Hive.init(documents.path);
+      registerConceptHiveAdapters();
+      await openConceptHiveBoxes();
+      final reopened = _repository(documents);
+      expect((await reopened.getMemoTemplates()).single.title, 'Title');
+      expect(
+          (await reopened.getConceptMemo(concept.id)).blocks.map((b) => b.text),
+          <String>['Title', 'Body']);
+      final item = (await reopened.getConceptChecklist(concept.id)).single;
+      expect(item.text, 'Prepare props');
+      expect(item.isDone, isFalse);
+      expect(item.order, 0);
+    });
+
+    test('memo media owners may be reserved before Concept or template save',
+        () async {
+      final repository = _repository(documents);
+      final conceptAsset = _asset(
+        id: 'pending-concept-asset',
+        owner: ManagedMediaOwner.shootMemo,
+        ownerId: 'concept_pending-concept',
+        extension: 'jpg',
+      );
+      final templateAsset = _asset(
+        id: 'pending-template-asset',
+        owner: ManagedMediaOwner.shootMemo,
+        ownerId: 'template_pending-template',
+        extension: 'jpg',
+      );
+
+      await repository.saveManagedMediaAsset(conceptAsset);
+      await repository.saveManagedMediaAsset(templateAsset);
+      expect(await repository.getManagedMediaAssets(), hasLength(2));
+
+      final invalidCover = _asset(
+        id: 'pending-cover-asset',
+        owner: ManagedMediaOwner.conceptCover,
+        ownerId: 'pending-concept',
+        extension: 'jpg',
+      );
+      await expectLater(
+          repository.saveManagedMediaAsset(invalidCover), throwsStateError);
+    });
+
+    test('Concept deletion removes its final memo image file reference',
+        () async {
+      final repository = _repository(documents);
+      final concept = _concept('concept-memo-cleanup');
+      await repository.saveConcept(concept);
+      final asset = _asset(
+        id: 'concept-memo-cleanup-asset',
+        owner: ManagedMediaOwner.shootMemo,
+        ownerId: 'concept_${concept.id}',
+        extension: 'jpg',
+      );
+      await repository.saveManagedMediaAsset(asset);
+      await _writeAsset(documents, asset, 'concept memo image');
+      await repository.saveConceptMemo(
+          concept.id,
+          ShootMemo(blocks: <ShootMemoBlock>[
+            ShootMemoBlock.image(
+              id: 'concept-image',
+              imageSource: MemoImageSource(
+                type: MemoImageSourceType.managedMedia,
+                sourceId: asset.id,
+              ),
+            ),
+          ]));
+
+      await repository.deleteConcept(concept.id);
+
+      expect(await repository.getManagedMediaAssets(), isEmpty);
+      expect(File(p.join(documents.path, asset.relativePath)).existsSync(),
+          isFalse);
+    });
+
+    test(
+        'template and Concept edits clean only the last shared image reference',
+        () async {
+      final repository = _repository(documents);
+      final concept = _concept('shared-memo-concept');
+      await repository.saveConcept(concept);
+      final now = DateTime.utc(2026, 10, 10);
+      final asset = _asset(
+        id: 'shared-memo-asset',
+        owner: ManagedMediaOwner.shootMemo,
+        ownerId: 'template_template-one',
+        extension: 'jpg',
+      );
+      await repository.saveManagedMediaAsset(asset);
+      await _writeAsset(documents, asset, 'shared memo image');
+      ShootMemo imageMemo(String id) => ShootMemo(blocks: <ShootMemoBlock>[
+            ShootMemoBlock.image(
+              id: id,
+              imageSource: MemoImageSource(
+                type: MemoImageSourceType.managedMedia,
+                sourceId: asset.id,
+              ),
+            ),
+          ]);
+      await repository.saveMemoTemplate(MemoTemplate(
+        id: 'template-one',
+        title: 'One',
+        body: imageMemo('template-one-image'),
+        createdAt: now,
+        updatedAt: now,
+      ));
+      await repository.saveMemoTemplate(MemoTemplate(
+        id: 'template-two',
+        title: 'Two',
+        body: imageMemo('template-two-image'),
+        createdAt: now,
+        updatedAt: now,
+      ));
+      await repository.saveConceptMemo(concept.id, imageMemo('concept-image'));
+
+      await repository.saveMemoTemplate(MemoTemplate(
+        id: 'template-one',
+        title: 'One',
+        body: ShootMemo(blocks: const []),
+        createdAt: now,
+        updatedAt: now,
+      ));
+      expect(File(p.join(documents.path, asset.relativePath)).existsSync(),
+          isTrue);
+      await repository.saveMemoTemplate(MemoTemplate(
+        id: 'template-two',
+        title: 'Two',
+        body: ShootMemo(blocks: const []),
+        createdAt: now,
+        updatedAt: now,
+      ));
+      expect(File(p.join(documents.path, asset.relativePath)).existsSync(),
+          isTrue);
+      await repository.saveConceptMemo(concept.id, ShootMemo(blocks: const []));
+
+      expect(await repository.getManagedMediaAssets(), isEmpty);
+      expect(File(p.join(documents.path, asset.relativePath)).existsSync(),
+          isFalse);
+    });
+
     test('survives restart with cover-only and memo-only records', () async {
       final repository = _repository(documents);
       final concept = _concept('concept-1');
@@ -87,7 +282,7 @@ void main() {
       expect(
         Hive.box<dynamic>(ConceptHiveBoxes.cameraPreferences)
             .get('concept_storage_schema_version'),
-        1,
+        2,
       );
       expect(await reopened.getResolvedCover(concept.id),
           isA<ResolvedConceptCover>());
@@ -384,6 +579,12 @@ void main() {
         name: 'Poses',
         order: 0,
       ));
+      await repository.saveTab(ConceptTab(
+        id: 'tab-light',
+        conceptId: concept.id,
+        name: 'Light',
+        order: 1,
+      ));
       final reference = ConceptReference(
         id: 'reference-aggregate',
         conceptId: concept.id,
@@ -402,6 +603,11 @@ void main() {
         note: 'Keep the horizon quiet',
       );
       await repository.addReference(reference);
+      await repository.addReferencesToTab(
+        concept.id,
+        ConceptTabKey.named('tab-light'),
+        <String>[reference.id],
+      );
       await repository.addTodo(ConceptTodo(
         id: 'todo-aggregate',
         conceptId: concept.id,
@@ -441,9 +647,23 @@ void main() {
       final reopened = _repository(documents);
       final savedReference = (await reopened.getReferences(concept.id)).single;
       expect(savedReference.tabId, 'tab-pose');
+      expect(savedReference.namedTabOrders.keys,
+          containsAll(<String>['tab-pose', 'tab-light']));
+      expect(
+        (await reopened.getReferencesForTab(
+          concept.id,
+          ConceptTabKey.named('tab-light'),
+        ))
+            .single
+            .id,
+        reference.id,
+      );
       expect(savedReference.frame.scale, 1.4);
       expect(savedReference.frame.offsetY, -.25);
-      expect((await reopened.getTabs(concept.id)).single.name, 'Poses');
+      expect(
+        (await reopened.getTabs(concept.id)).first.name,
+        'Poses',
+      );
       expect((await reopened.getTodos(concept.id)).single.isDone, isTrue);
       final persistedCanvas = await reopened.getCanvasDocument(
         concept.id,
@@ -452,6 +672,95 @@ void main() {
       expect(persistedCanvas?.id, canvas.id);
       expect(persistedCanvas?.strokes.single.points.last.y, 4.5);
       expect((await reopened.getCanvasInstances(canvas.id)).single.zIndex, 4);
+    });
+
+    test('independent reference orders survive restart', () async {
+      var repository = _repository(documents);
+      final concept = _concept('concept-order');
+      await repository.saveConcept(concept);
+      await repository.saveTab(ConceptTab(
+        id: 'tab-order',
+        conceptId: concept.id,
+        name: 'Order',
+        order: 0,
+      ));
+      for (var index = 0; index < 3; index++) {
+        await repository.addReference(ConceptReference(
+          id: 'order-ref-$index',
+          conceptId: concept.id,
+          photoId: 'order-photo-$index',
+          tabId: index < 2 ? 'tab-order' : null,
+          order: index,
+        ));
+      }
+      await repository.addTodo(ConceptTodo(
+        id: 'order-todo-0',
+        conceptId: concept.id,
+        referenceId: 'order-ref-0',
+        order: 0,
+      ));
+      await repository.addTodo(ConceptTodo(
+        id: 'order-todo-2',
+        conceptId: concept.id,
+        referenceId: 'order-ref-2',
+        order: 1,
+      ));
+      await repository.reorderReferences(
+        concept.id,
+        ConceptTabKey.all,
+        <String>['order-ref-2', 'order-ref-0', 'order-ref-1'],
+      );
+      await repository.reorderReferences(
+        concept.id,
+        ConceptTabKey.named('tab-order'),
+        <String>['order-ref-1', 'order-ref-0'],
+      );
+      await repository.reorderReferences(
+        concept.id,
+        ConceptTabKey.todo,
+        <String>['order-ref-2', 'order-ref-0'],
+      );
+      await repository.transferReferencesToTab(
+        concept.id,
+        ConceptTabKey.named('tab-order'),
+        <String>['order-ref-2'],
+      );
+      await repository.transferReferencesToTab(
+        concept.id,
+        ConceptTabKey.todo,
+        <String>['order-ref-1'],
+      );
+      await _flushConceptBoxes();
+      await Hive.close();
+
+      Hive.init(documents.path);
+      registerConceptHiveAdapters();
+      await openConceptHiveBoxes();
+      repository = _repository(documents);
+      expect(
+        (await repository.getReferencesForTab(
+          concept.id,
+          ConceptTabKey.all,
+        ))
+            .map((value) => value.id),
+        <String>['order-ref-2', 'order-ref-0', 'order-ref-1'],
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          concept.id,
+          ConceptTabKey.named('tab-order'),
+        ))
+            .map((value) => value.id),
+        <String>['order-ref-1', 'order-ref-0', 'order-ref-2'],
+      );
+      expect(
+        (await repository.getReferencesForTab(
+          concept.id,
+          ConceptTabKey.todo,
+        ))
+            .map((value) => value.id),
+        <String>['order-ref-2', 'order-ref-0', 'order-ref-1'],
+      );
     });
 
     test('concurrent canvas strokes retain all marks in one document',
@@ -818,6 +1127,11 @@ HiveConceptRepository _repository(
       instances: Hive.box<CanvasInstance>(ConceptHiveBoxes.canvasInstances),
       memo: Hive.box<ShootMemo>(ConceptHiveBoxes.shootMemo),
       assets: Hive.box<ManagedMediaAsset>(ConceptHiveBoxes.managedMediaAssets),
+      memoTemplates: Hive.box<MemoTemplate>(ConceptHiveBoxes.memoTemplates),
+      checklistTemplates:
+          Hive.box<ChecklistTemplate>(ConceptHiveBoxes.checklistTemplates),
+      checklistItems: Hive.box<ConceptChecklistItem>(
+          ConceptHiveBoxes.conceptChecklistItems),
       lifecycle: Hive.box<dynamic>(ConceptHiveBoxes.cameraPreferences),
       documentsDirectory: documents,
       beforePhotoDeletionCompletion: beforePhotoDeletionCompletion,
@@ -887,6 +1201,10 @@ Future<void> _flushConceptBoxes() => Future.wait(<Future<void>>[
       Hive.box<CanvasInstance>(ConceptHiveBoxes.canvasInstances).flush(),
       Hive.box<ShootMemo>(ConceptHiveBoxes.shootMemo).flush(),
       Hive.box<ManagedMediaAsset>(ConceptHiveBoxes.managedMediaAssets).flush(),
+      Hive.box<MemoTemplate>(ConceptHiveBoxes.memoTemplates).flush(),
+      Hive.box<ChecklistTemplate>(ConceptHiveBoxes.checklistTemplates).flush(),
+      Hive.box<ConceptChecklistItem>(ConceptHiveBoxes.conceptChecklistItems)
+          .flush(),
       Hive.box<dynamic>(ConceptHiveBoxes.cameraPreferences).flush(),
     ]);
 

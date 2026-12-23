@@ -7,7 +7,35 @@ import 'package:photographers_reference_app/src/presentation/widgets/collage_pho
 import 'package:photographers_reference_app/src/utils/edit_build_crop_handlers.dart';
 
 void main() {
-  test('trackpad scale component is ignored while its pan moves canvas', () {
+  test('embedded Canvas autosave stays closed until hydration completes', () {
+    final gate = EmbeddedCollageAutosaveGate();
+
+    expect(gate.canSave, isFalse,
+        reason: 'initial rebuilds must not overwrite saved zoom and pan');
+    gate.markHydrated();
+    expect(gate.canSave, isTrue);
+  });
+
+  test('new Concept Canvas starts at three quarters of logarithmic zoom', () {
+    final scale = CollageZoomMath.scaleForSlider(
+      position: .75,
+      minScale: .9,
+      maxScale: 60,
+    );
+
+    expect(
+      CollageZoomMath.sliderForScale(
+        scale: scale,
+        minScale: .9,
+        maxScale: 60,
+      ),
+      closeTo(.75, 1e-9),
+    );
+    expect(scale, greaterThan(20));
+    expect(scale, lessThan(22));
+  });
+
+  test('trackpad canvas helper only pans and never changes canvas zoom', () {
     final current = TransformMath.matrixFromOffsetScale(
       const Offset(-240, 80),
       1.5,
@@ -18,7 +46,6 @@ void main() {
     final result = TransformMath.trackpadCanvasPan(
       current: current,
       panDelta: const Offset(30, -12),
-      gestureScale: 1.4,
       itemGestureActive: false,
     );
 
@@ -27,7 +54,7 @@ void main() {
     expect(TransformMath.getScale(result), 1.5);
   });
 
-  test('trackpad scale without pan does not change the canvas matrix', () {
+  test('trackpad canvas helper does nothing without pan', () {
     final current = TransformMath.matrixFromOffsetScale(
       const Offset(-240, 80),
       1.5,
@@ -37,7 +64,6 @@ void main() {
     final result = TransformMath.trackpadCanvasPan(
       current: current,
       panDelta: Offset.zero,
-      gestureScale: 1.4,
       itemGestureActive: false,
     );
 
@@ -55,7 +81,6 @@ void main() {
     final result = TransformMath.trackpadCanvasPan(
       current: current,
       panDelta: const Offset(16, 9),
-      gestureScale: 1,
       itemGestureActive: true,
     );
 
@@ -80,7 +105,6 @@ void main() {
       final result = TransformMath.trackpadCanvasPan(
         current: current,
         panDelta: panDelta,
-        gestureScale: 1,
         itemGestureActive: false,
       );
       final screenPointAfter = MatrixUtils.transformPoint(result, canvasPoint);
@@ -140,6 +164,52 @@ void main() {
     await tester.pump();
 
     expect(canvasPan, panDelta);
+    expect(photoGestureStarts, 0);
+    expect(photoGestureUpdates, 0);
+  });
+
+  testWidgets('embedded canvas routes two-finger trackpad gestures to canvas', (
+    tester,
+  ) async {
+    var canvasPan = Offset.zero;
+    var photoGestureStarts = 0;
+    var photoGestureUpdates = 0;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Center(
+          child: Listener(
+            onPointerPanZoomUpdate: (event) {
+              canvasPan += event.panDelta;
+            },
+            child: PhotoTransformGestureDetector(
+              key: const ValueKey('embedded-photo'),
+              behavior: HitTestBehavior.opaque,
+              onScaleStart: (_) => photoGestureStarts += 1,
+              onScaleUpdate: (_) => photoGestureUpdates += 1,
+              child: const SizedBox(width: 200, height: 160),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final trackpad = TestPointer(1, PointerDeviceKind.trackpad);
+    final center = tester.getCenter(
+      find.byKey(const ValueKey('embedded-photo')),
+    );
+    await tester.sendEventToBinding(trackpad.panZoomStart(center));
+    await tester.sendEventToBinding(
+      trackpad.panZoomUpdate(
+        center,
+        pan: const Offset(24, -10),
+        scale: 1.25,
+      ),
+    );
+    await tester.sendEventToBinding(trackpad.panZoomEnd());
+    await tester.pump();
+
+    expect(canvasPan, const Offset(24, -10));
     expect(photoGestureStarts, 0);
     expect(photoGestureUpdates, 0);
   });

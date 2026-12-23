@@ -15,6 +15,7 @@ class ActionBar extends StatelessWidget {
   final VoidCallback onCancel;
   final VoidCallback enableSelectPhotoMode;
   final VoidCallback deletePhoto;
+  final String deleteTooltip;
   final VoidCallback onAddToFolder;
   final VoidCallback onAddToFolderMulti;
   final VoidCallback onAddToTag;
@@ -35,6 +36,7 @@ class ActionBar extends StatelessWidget {
     required this.onCancel,
     required this.enableSelectPhotoMode,
     required this.deletePhoto,
+    this.deleteTooltip = 'Delete Image',
     required this.onAddToFolder,
     required this.onAddToFolderMulti,
     required this.onAddToTag,
@@ -175,7 +177,7 @@ class ActionBar extends StatelessWidget {
                       color: Color.fromARGB(255, 120, 13, 13),
                     ),
                     onPressed: deletePhoto,
-                    tooltip: 'Delete Image',
+                    tooltip: deleteTooltip,
                   ),
                 ],
               ),

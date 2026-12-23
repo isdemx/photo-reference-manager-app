@@ -6,10 +6,12 @@ list(APPEND FLUTTER_PLUGIN_LIST
   desktop_drop
   desktop_multi_window
   file_selector_windows
+  irondash_engine_context
   local_auth_windows
   permission_handler_windows
   screen_retriever_windows
   share_plus
+  super_native_extensions
   url_launcher_windows
   window_manager
 )

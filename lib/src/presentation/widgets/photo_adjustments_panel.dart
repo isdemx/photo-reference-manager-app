@@ -20,6 +20,11 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
   final bool compactHorizontal;
   final bool useExposureControl;
   final bool showOpacity;
+  final bool showTransforms;
+  final bool showHistogram;
+  final List<Widget> extraActions;
+  final bool transparentBackground;
+  final bool denseSliders;
   final EditHistogram? histogram;
   final String? histogramMessage;
 
@@ -63,6 +68,11 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
     this.compactHorizontal = false,
     this.useExposureControl = false,
     this.showOpacity = true,
+    this.showTransforms = true,
+    this.showHistogram = true,
+    this.extraActions = const [],
+    this.transparentBackground = false,
+    this.denseSliders = false,
     this.histogram,
     this.histogramMessage,
     required this.brightness,
@@ -97,7 +107,9 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
     final appColors = context.appThemeColors;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Material(
-      color: appColors.surface.withValues(alpha: isDark ? 0.94 : 0.97),
+      color: transparentBackground
+          ? Colors.transparent
+          : appColors.surface.withValues(alpha: isDark ? 0.94 : 0.97),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
         child: Builder(
@@ -105,6 +117,7 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
             final thumbRadius = useExposureControl ? 6.75 : 5.5;
             final sliders = <Widget>[
               MiniSlider(
+                dense: denseSliders,
                 thumbRadius: thumbRadius,
                 label: useExposureControl ? 'Exposure' : 'Brightness',
                 value: useExposureControl ? exposure : brightness,
@@ -120,6 +133,7 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
                     : onBrightnessChanged,
               ),
               MiniSlider(
+                dense: denseSliders,
                 thumbRadius: thumbRadius,
                 label: 'Saturation',
                 value: saturation,
@@ -140,6 +154,7 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
                 onChanged: onSaturationChanged,
               ),
               MiniSlider(
+                dense: denseSliders,
                 thumbRadius: thumbRadius,
                 label: 'Temperature',
                 value: temp,
@@ -161,6 +176,7 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
               ),
               if (useExposureControl)
                 MiniSlider(
+                  dense: denseSliders,
                   thumbRadius: thumbRadius,
                   label: 'Tint',
                   value: tint,
@@ -177,6 +193,7 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
                   onChanged: onTintChanged ?? (_) {},
                 ),
               MiniSlider(
+                dense: denseSliders,
                 thumbRadius: thumbRadius,
                 label: 'Hue',
                 value: hue,
@@ -190,6 +207,7 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
                 onChanged: onHueChanged,
               ),
               MiniSlider(
+                dense: denseSliders,
                 thumbRadius: thumbRadius,
                 label: 'Contrast',
                 value: contrast,
@@ -204,6 +222,7 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
               ),
               if (useExposureControl) ...[
                 MiniSlider(
+                  dense: denseSliders,
                   thumbRadius: thumbRadius,
                   label: 'Highlights',
                   value: highlights,
@@ -215,6 +234,7 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
                   onChanged: onHighlightsChanged ?? (_) {},
                 ),
                 MiniSlider(
+                  dense: denseSliders,
                   thumbRadius: thumbRadius,
                   label: 'Shadows',
                   value: shadows,
@@ -226,6 +246,7 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
                   onChanged: onShadowsChanged ?? (_) {},
                 ),
                 MiniSlider(
+                  dense: denseSliders,
                   thumbRadius: thumbRadius,
                   label: 'Whites',
                   value: whites,
@@ -237,6 +258,7 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
                   onChanged: onWhitesChanged ?? (_) {},
                 ),
                 MiniSlider(
+                  dense: denseSliders,
                   thumbRadius: thumbRadius,
                   label: 'Blacks',
                   value: blacks,
@@ -250,6 +272,7 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
               ],
               if (showOpacity)
                 MiniSlider(
+                  dense: denseSliders,
                   thumbRadius: thumbRadius,
                   label: 'Opacity',
                   value: opacity,
@@ -263,11 +286,11 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
             ];
 
             final histogramWidget =
-                histogram != null || histogramMessage != null
+                showHistogram && (histogram != null || histogramMessage != null)
                     ? Padding(
                         padding: const EdgeInsets.fromLTRB(0, 4, 0, 2),
                         child: histogram != null
-                            ? _HistogramView(histogram: histogram!)
+                            ? EditHistogramView(histogram: histogram!)
                             : Text(
                                 histogramMessage!,
                                 textAlign: TextAlign.center,
@@ -280,22 +303,25 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
                     : const SizedBox.shrink();
 
             final actions = <Widget>[
-              ActionIcon(
-                icon: Icons.rotate_left,
-                tooltip: 'Rotate -90°',
-                onPressed: onRotateLeft,
-              ),
-              ActionIcon(
-                icon: Icons.rotate_right,
-                tooltip: 'Rotate +90°',
-                onPressed: onRotateRight,
-              ),
-              ActionIcon(
-                icon: Icons.flip,
-                tooltip: 'Flip horizontal',
-                onPressed: onFlipX,
-              ),
-              if (onFlipY != null)
+              if (showTransforms)
+                ActionIcon(
+                  icon: Icons.rotate_left,
+                  tooltip: 'Rotate -90°',
+                  onPressed: onRotateLeft,
+                ),
+              if (showTransforms)
+                ActionIcon(
+                  icon: Icons.rotate_right,
+                  tooltip: 'Rotate +90°',
+                  onPressed: onRotateRight,
+                ),
+              if (showTransforms)
+                ActionIcon(
+                  icon: Icons.flip,
+                  tooltip: 'Flip horizontal',
+                  onPressed: onFlipX,
+                ),
+              if (showTransforms && onFlipY != null)
                 ActionIcon(
                   icon: Icons.flip_camera_android,
                   tooltip: 'Flip vertical',
@@ -334,6 +360,7 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
                     ),
                   ),
                 ),
+              ...extraActions,
               if (onReset != null)
                 SizedBox(
                   height: 28,
@@ -407,7 +434,10 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
                     Divider(color: appColors.border, height: 1),
                     const SizedBox(height: 8),
                     ...sliders.expand(
-                      (slider) => [slider, const SizedBox(height: 7)],
+                      (slider) => [
+                        slider,
+                        SizedBox(height: denseSliders ? 2 : 7),
+                      ],
                     ),
                   ],
                 ),
@@ -570,16 +600,21 @@ class PhotoAdjustmentsPanel extends StatelessWidget {
   }
 }
 
-class _HistogramView extends StatefulWidget {
+class EditHistogramView extends StatefulWidget {
   final EditHistogram histogram;
+  final bool compact;
 
-  const _HistogramView({required this.histogram});
+  const EditHistogramView({
+    super.key,
+    required this.histogram,
+    this.compact = false,
+  });
 
   @override
-  State<_HistogramView> createState() => _HistogramViewState();
+  State<EditHistogramView> createState() => _EditHistogramViewState();
 }
 
-class _HistogramViewState extends State<_HistogramView> {
+class _EditHistogramViewState extends State<EditHistogramView> {
   bool _showRed = true;
   bool _showGreen = true;
   bool _showBlue = true;
@@ -589,7 +624,7 @@ class _HistogramViewState extends State<_HistogramView> {
   Widget build(BuildContext context) {
     final colors = context.appThemeColors;
     return SizedBox(
-      height: 162,
+      height: widget.compact ? 92 : 162,
       child: Column(
         children: [
           Expanded(
@@ -605,13 +640,14 @@ class _HistogramViewState extends State<_HistogramView> {
                 padding: const EdgeInsets.fromLTRB(8, 6, 8, 3),
                 child: Stack(
                   children: [
-                    Align(
-                      alignment: Alignment.topLeft,
-                      child: Text(
-                        'RGB + L  •  post-adjustment  •  √ density',
-                        style: TextStyle(color: colors.subtle, fontSize: 9),
+                    if (!widget.compact)
+                      Align(
+                        alignment: Alignment.topLeft,
+                        child: Text(
+                          'RGB + L  •  post-adjustment  •  √ density',
+                          style: TextStyle(color: colors.subtle, fontSize: 9),
+                        ),
                       ),
-                    ),
                     Align(
                       alignment: Alignment.bottomRight,
                       child: Text(
@@ -624,38 +660,39 @@ class _HistogramViewState extends State<_HistogramView> {
               ),
             ),
           ),
-          SizedBox(
-            height: 28,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.start,
-              children: [
-                _HistogramChannelToggle(
-                  label: 'Red',
-                  color: Colors.redAccent,
-                  selected: _showRed,
-                  onChanged: () => setState(() => _showRed = !_showRed),
-                ),
-                _HistogramChannelToggle(
-                  label: 'Green',
-                  color: Colors.greenAccent,
-                  selected: _showGreen,
-                  onChanged: () => setState(() => _showGreen = !_showGreen),
-                ),
-                _HistogramChannelToggle(
-                  label: 'Blue',
-                  color: Colors.blueAccent,
-                  selected: _showBlue,
-                  onChanged: () => setState(() => _showBlue = !_showBlue),
-                ),
-                _HistogramChannelToggle(
-                  label: 'White',
-                  color: Colors.white,
-                  selected: _showWhite,
-                  onChanged: () => setState(() => _showWhite = !_showWhite),
-                ),
-              ],
+          if (!widget.compact)
+            SizedBox(
+              height: 28,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.start,
+                children: [
+                  _HistogramChannelToggle(
+                    label: 'Red',
+                    color: Colors.redAccent,
+                    selected: _showRed,
+                    onChanged: () => setState(() => _showRed = !_showRed),
+                  ),
+                  _HistogramChannelToggle(
+                    label: 'Green',
+                    color: Colors.greenAccent,
+                    selected: _showGreen,
+                    onChanged: () => setState(() => _showGreen = !_showGreen),
+                  ),
+                  _HistogramChannelToggle(
+                    label: 'Blue',
+                    color: Colors.blueAccent,
+                    selected: _showBlue,
+                    onChanged: () => setState(() => _showBlue = !_showBlue),
+                  ),
+                  _HistogramChannelToggle(
+                    label: 'White',
+                    color: Colors.white,
+                    selected: _showWhite,
+                    onChanged: () => setState(() => _showWhite = !_showWhite),
+                  ),
+                ],
+              ),
             ),
-          ),
         ],
       ),
     );

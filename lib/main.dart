@@ -41,6 +41,7 @@ import 'package:photographers_reference_app/src/presentation/bloc/theme_cubit.da
 
 import 'package:photographers_reference_app/src/presentation/screens/all_photos_screen.dart';
 import 'package:photographers_reference_app/src/presentation/screens/all_tags_screen.dart';
+import 'package:photographers_reference_app/src/presentation/screens/concepts_screen.dart';
 import 'package:photographers_reference_app/src/presentation/screens/folder_screen.dart';
 import 'package:photographers_reference_app/src/presentation/screens/lite_photo_viewer_screen.dart';
 import 'package:photographers_reference_app/src/presentation/screens/lite_viewer_dispatch_screen.dart';
@@ -53,6 +54,7 @@ import 'package:photographers_reference_app/src/presentation/widgets/rating_prom
 import 'package:photographers_reference_app/src/presentation/widgets/migration_overlay_host.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/app_lock_host.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/drag_drop_import_overlay.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/global_clipboard_paste_handler.dart';
 
 import 'package:photographers_reference_app/src/services/shared_tags_sync_service.dart';
 import 'package:photographers_reference_app/src/services/shared_folders_sync_service.dart';
@@ -177,6 +179,19 @@ void main(List<String> args) async {
     ));
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       _firstFrameRendered = true;
+      // Applying the hidden title-bar style before runApp is not sufficient on
+      // every macOS launch: attaching Flutter's content view can leave the
+      // native traffic-light buttons hidden even though the title bar itself
+      // is present. Re-apply the window chrome after the first frame, when the
+      // final content view hierarchy is installed.
+      if (isMacOSDesktopPlatform && !isChildWindow) {
+        try {
+          await windowManager.setTitleBarStyle(
+            TitleBarStyle.hidden,
+            windowButtonVisibility: true,
+          );
+        } catch (_) {}
+      }
       if (shouldShowWindowAfterFirstFrame) {
         try {
           await windowManager.show();
@@ -633,10 +648,12 @@ class MyApp extends StatelessWidget {
                   });
                 }
                 final content = child ?? const SizedBox.shrink();
-                return DragDropImportOverlay(
-                  child: AppLockHost(
-                    enabled: !bypassAppLock,
-                    child: MigrationOverlayHost(child: content),
+                return GlobalClipboardPasteHandler(
+                  child: DragDropImportOverlay(
+                    child: AppLockHost(
+                      enabled: !bypassAppLock,
+                      child: MigrationOverlayHost(child: content),
+                    ),
                   ),
                 );
               },
@@ -686,6 +703,11 @@ class MyApp extends StatelessWidget {
                 if (route == '/all_tags') {
                   return [
                     MaterialPageRoute(builder: (_) => const AllTagsScreen())
+                  ];
+                }
+                if (route == '/concepts') {
+                  return [
+                    MaterialPageRoute(builder: (_) => const ConceptsScreen())
                   ];
                 }
                 if (route == '/folder') {
@@ -757,6 +779,7 @@ class MyApp extends StatelessWidget {
                 '/all_tags': (_) => const AllTagsScreen(),
                 '/all_photos': (_) => const AllPhotosScreen(),
                 '/my_collages': (_) => const MyCollagesScreen(),
+                '/concepts': (_) => const ConceptsScreen(),
               },
               onGenerateRoute: (settings) {
                 if (settings.name == '/folder') {

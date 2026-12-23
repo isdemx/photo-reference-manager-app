@@ -21,7 +21,7 @@
 ### Новые сущности
 
 * `Concept`: стабильный ID, title, shortBrief, shootNotes/необязательные творческие подсказки, `cover`-ссылка (`auto` или `manual`, source `ConceptReference`/`Photo`/cover-only asset), необязательные `shootDate` и `location`, created/updated, состояние последней активной вкладки. `shootDate` — локальная календарная дата без времени; `location` — строка без геокодинга.
-* `ConceptReference`: стабильный ID, `conceptId`, `photoId`, nullable `tabId`, общий порядок, нормализованный frame (crop/scale/offset), optional note. Это ссылка, не копия `Photo` и не Canvas instance.
+* `ConceptReference`: стабильный ID, `conceptId`, `photoId`, nullable `tabId`, legacy-порядок для миграции, нормализованный frame (crop/scale/offset), optional note. Это ссылка, не копия `Photo` и не Canvas instance. Целевой ручной порядок хранится отдельно для каждого scope (`All`, каждая named tab, `To-do`), поэтому перестановка в одном scope не меняет остальные.
 * `ConceptTab`: ID, `conceptId`, name, порядок. Системные `All` и `To-do` не являются пользовательскими табами и не могут быть переименованы/удалены.
 * `ConceptTodo`: отдельная связь `conceptId + referenceId`, `isDone`, порядок/даты. Она копирует именно задачу, не `Photo` и не reference; один reference имеет максимум одну To-do-связь.
 * `CanvasDocument` на пару `conceptId + tabKey` и `CanvasInstance`: instance ID, source `referenceId`, независимые position/scale/rotation/z-order. Один reference допускает много instances.
@@ -51,6 +51,8 @@ Header содержит две взаимоисключающие кнопки `
 Drop на `To-do` создаёт (идемпотентно) `ConceptTodo`, сохраняя исходный reference в `All` и named tab. To-do выглядит как обычная двухколоночная галерея. На карточке — ненавязчивая кнопка Done; Done затемняет/помечает карточку, повторное действие возвращает её в работу. По умолчанию completed скрыты; компактный toggle `Show completed` показывает их затемнёнными и показывает их число, чтобы скрытие не выглядело потерей. Точное расположение кнопки Done — предмет ранней UX-проверки, но не блокер реализации.
 
 Для длинных табов: горизонтальная автопрокрутка ленты во время drag, видимая цель, а также fallback `Move to tab…` с поиском. Удаление named tab снимает назначение с references и удаляет только canvas этого tab после подтверждения; sources и Todo не удаляются.
+
+Внутри `All`, каждой named tab и `To-do` доступен ручной reorder одной карточки или multi-selection. На macOS это обычный primary-button drag без отдельного Move mode; на touch — long press/drag, не конфликтующий со scroll. Gap перед первой, между соседними и после последней карточки обозначается контрастным insertion divider. Batch сохраняет взаимный порядок текущего scope. Hover и cancel не меняют storage; drop атомарно сохраняет только порядок текущего scope. Перенос в named tab изменяет assignment, перенос в `To-do` идемпотентно создаёт todo, а drop на Canvas не меняет Gallery order. Доступные альтернативы: `Move before/after`, `Move to start/end`, `Move to tab…`.
 
 ### Холст вкладки
 
@@ -87,14 +89,14 @@ Privacy: не отправлять фото/геоданные/metadata в се�
 Функция принята, когда выполняются все пункты:
 
 1. Созданный Concept с date/location, manual/automatic cover, notes, tabs и активным view восстанавливается после restart и backup/restore без изменения старых Folder/Photo.
-2. All/named/To-do ведут себя по инвариантам выше; drop, Done, hide/show completed, удаление tab и orphan source не удаляют original Photo.
+2. All/named/To-do ведут себя по инвариантам выше; drop, Done, hide/show completed, независимый reorder, удаление tab и orphan source не удаляют original Photo. Порядок каждого scope переживает restart/backup и не влияет на другие scopes.
 3. Reframe и Canvas не меняют source Photo; multiple Canvas instances независимы; `Remove from canvas` безопасен.
 4. `Add to…` разделяет типы, явно показывает destination tab, поддерживает batch/search, не мутирует на Cancel и не создаёт duplicate reference.
 5. Memo едина между Concepts, редактируется обоими входами; memo-only/cover-only media восстанавливаются, не появляются в Gallery и очищаются безопасно.
 6. Concept tap открывает обычный viewer parity; camera action доступен только в нужном контексте. Камера соблюдает FOV/format, overlay, один frozen still, clean explicit save и ошибки/permissions.
 7. iPhone/Android и macOS альтернативы жестам проверены; profile/release smoke для длинного Concept, большой canvas и camera выполняется с измеренными результатами.
 
-Обязательная матрица тестов: unit (модель, migration, invariants, crop math/FOV), widget (sticky header, tabs, draft dialog, memo, todo, accessibility), integration (CRUD → restart, backup → restore, deletion/orphans, viewer/camera save) и ручная UX-проверка пяти потоков: найти reference; добавить batch; drag tab; canvas и возврат; reference camera → frozen → оба save пути. Тестировать на чистой установке и обновлении базы с существующими photo/folder/collage, на iOS/Android и macOS где применимо.
+Обязательная матрица тестов: unit (модель, per-scope order/migration/invariants, batch insertion math, crop math/FOV), widget (sticky header, tabs, insertion divider, draft dialog, memo, todo, accessibility), integration (CRUD → restart, reorder → restart/backup → restore, deletion/orphans, viewer/camera save) и ручная UX-проверка потоков: найти reference; добавить batch; reorder single/batch в начало/середину/конец; drag tab; canvas и возврат; reference camera → frozen → оба save пути. Тестировать на чистой установке и обновлении базы с существующими photo/folder/collage, на iOS/Android и macOS где применимо.
 
 ## Зафиксированные допущения и риск
 

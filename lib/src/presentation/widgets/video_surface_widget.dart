@@ -24,6 +24,9 @@ class VideoSurface extends StatefulWidget {
 
   final ValueChanged<VideoPlayerController>? onControllerReady;
 
+  /// Called only when the user starts playback by tapping the surface.
+  final VoidCallback? onPlaybackStarted;
+
   const VideoSurface({
     Key? key,
     required this.filePath,
@@ -38,6 +41,7 @@ class VideoSurface extends StatefulWidget {
     this.externalPositionFrac,
     this.externalSeekId,
     this.onControllerReady,
+    this.onPlaybackStarted,
   }) : super(key: key);
 
   @override
@@ -214,12 +218,14 @@ class _VideoSurfaceState extends State<VideoSurface> {
     // ТАП — пауза/плей
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: () {
+      onTap: () async {
         if (_c.value.isPlaying) {
-          _c.pause();
+          await _c.pause();
         } else {
-          _c.play();
+          await _c.play();
+          widget.onPlaybackStarted?.call();
         }
+        if (!mounted) return;
         setState(() {});
       },
       child: FittedBox(

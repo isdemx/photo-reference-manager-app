@@ -2,7 +2,9 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
+import 'package:photographers_reference_app/src/data/adapters/concept_hive_adapters.dart';
 import 'package:photographers_reference_app/src/domain/entities/collage.dart';
+import 'package:photographers_reference_app/src/domain/entities/concept.dart';
 import 'package:photographers_reference_app/src/domain/entities/folder.dart';
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 import 'package:photographers_reference_app/src/storage/concept_storage_contract.dart';
@@ -11,7 +13,7 @@ void main() {
   group('Concept storage contract', () {
     test('reserved type IDs and box names are unique and outside legacy IDs',
         () {
-      expect(ConceptHiveTypeIds.all.length, 10);
+      expect(ConceptHiveTypeIds.all.length, 13);
       expect(
         ConceptHiveTypeIds.all.intersection(LegacyHiveTypeIds.all),
         isEmpty,
@@ -52,6 +54,84 @@ void main() {
         ),
         throwsArgumentError,
       );
+    });
+
+    test('Concept stores its complete embedded Canvas snapshot', () async {
+      final tempDirectory = await Directory.systemTemp.createTemp(
+        'refma-concept-canvas-storage-test-',
+      );
+      addTearDown(() async {
+        await Hive.close();
+        if (await tempDirectory.exists()) {
+          await tempDirectory.delete(recursive: true);
+        }
+      });
+      Hive.init(tempDirectory.path);
+      _registerLegacyAdapters();
+      if (!Hive.isAdapterRegistered(ConceptHiveTypeIds.concept)) {
+        Hive.registerAdapter(ConceptAdapter());
+      }
+      final concepts = await Hive.openBox<Concept>('embedded-concepts');
+      final now = DateTime.utc(2026, 10, 10);
+      await concepts.put(
+        'concept-1',
+        Concept(
+          id: 'concept-1',
+          title: 'Studio',
+          createdAt: now,
+          updatedAt: now,
+          canvasCollages: <String, Collage>{
+            ConceptTabKey.all: Collage(
+              id: 'concept-collage:concept-1:all',
+              title: 'Studio · All',
+              backgroundColorValue: 0xFF121212,
+              backgroundTextureId: 'film_grain',
+              backgroundTextureOpacity: .31,
+              items: <CollageItem>[
+                CollageItem(
+                  fileName: 'pose.jpg',
+                  photoId: 'photo-1',
+                  offsetX: 10,
+                  offsetY: 20,
+                  scale: 1.4,
+                  rotation: .1,
+                  baseWidth: 300,
+                  baseHeight: 400,
+                  internalOffsetX: 2,
+                  internalOffsetY: 3,
+                  brightness: .1,
+                  saturation: .2,
+                  temp: .3,
+                  hue: .4,
+                  contrast: .5,
+                  opacity: .8,
+                  cropRectLeft: 0,
+                  cropRectTop: .1,
+                  cropRectRight: 1,
+                  cropRectBottom: .9,
+                  zIndex: 1,
+                ),
+              ],
+              dateCreated: now,
+              dateUpdated: now,
+              canvasOffsetX: 40,
+              canvasOffsetY: 50,
+              canvasScale: 2,
+            ),
+          },
+        ),
+      );
+      await concepts.flush();
+      await Hive.close();
+
+      Hive.init(tempDirectory.path);
+      final reopened = await Hive.openBox<Concept>('embedded-concepts');
+      final canvas = reopened.get('concept-1')!.canvasCollages['all']!;
+      expect(canvas.canvasScale, 2);
+      expect(canvas.backgroundTextureId, 'film_grain');
+      expect(canvas.backgroundTextureOpacity, .31);
+      expect(canvas.items.single.photoId, 'photo-1');
+      expect(canvas.items.single.cropRectTop, .1);
     });
 
     test('legacy Photo, Folder, and Collage values reopen unchanged', () async {

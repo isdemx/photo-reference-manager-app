@@ -16,3 +16,4 @@ android/app/build/
 
 # Other
 *.lock
+.DS_Store

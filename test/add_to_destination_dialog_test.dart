@@ -1,16 +1,20 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:photographers_reference_app/src/domain/entities/category.dart';
 import 'package:photographers_reference_app/src/domain/entities/concept.dart';
 import 'package:photographers_reference_app/src/domain/entities/folder.dart';
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
+import 'package:photographers_reference_app/src/domain/repositories/category_repository.dart';
 import 'package:photographers_reference_app/src/domain/repositories/concept_repository.dart';
 import 'package:photographers_reference_app/src/domain/repositories/folder_repository.dart';
 import 'package:photographers_reference_app/src/domain/repositories/in_memory_concept_repository.dart';
 import 'package:photographers_reference_app/src/domain/repositories/photo_repository.dart';
+import 'package:photographers_reference_app/src/presentation/bloc/category_bloc.dart';
 import 'package:photographers_reference_app/src/presentation/bloc/folder_bloc.dart';
 import 'package:photographers_reference_app/src/presentation/bloc/photo_bloc.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/add_to_destination_dialog.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   test('Concept target uses the explicit tab, never last active tab', () async {
@@ -117,6 +121,7 @@ void main() {
 
   testWidgets('Cancel leaves folder membership untouched after draft toggles',
       (tester) async {
+    SharedPreferences.setMockInitialValues({});
     final photo = _photo('one');
     final photoRepository = _PhotoRepository([photo]);
     final folderRepository = _FolderRepository([
@@ -131,6 +136,16 @@ void main() {
     ]);
     final folders = FolderBloc(folderRepository: folderRepository)
       ..add(LoadFolders());
+    final categories = CategoryBloc(
+      categoryRepository: _CategoryRepository([
+        Category(
+          id: 'category',
+          name: 'People',
+          folderIds: const ['target'],
+          sortOrder: 0,
+        ),
+      ]),
+    )..add(LoadCategories());
     final photoBloc = PhotoBloc(photoRepository: photoRepository);
     final concepts = InMemoryConceptRepository();
     await tester.pumpWidget(MaterialApp(
@@ -141,6 +156,7 @@ void main() {
         child: MultiBlocProvider(
           providers: [
             BlocProvider<FolderBloc>.value(value: folders),
+            BlocProvider<CategoryBloc>.value(value: categories),
             BlocProvider<PhotoBloc>.value(value: photoBloc),
           ],
           child: Builder(
@@ -160,6 +176,14 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Folders'));
     await tester.pumpAndSettle();
+    expect(find.byKey(const Key('add-to-new-folder')), findsOneWidget);
+    expect(find.byKey(const Key('add-to-folder-view-mode')), findsOneWidget);
+    expect(find.byKey(const Key('add-to-folder-sort')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('add-to-folder-view-mode')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('add-to-category-category')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('add-to-category-category')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('add-to-folder-target')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Cancel'));
@@ -167,6 +191,44 @@ void main() {
 
     expect(photo.folderIds, isEmpty);
     expect(photoRepository.updateCalls, 0);
+  });
+
+  testWidgets('New Concept creates a title-only concept with selected photos',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final photos = [_photo('one'), _photo('two')];
+    final concepts = InMemoryConceptRepository();
+    final folderBloc = FolderBloc(folderRepository: _FolderRepository([]))
+      ..add(LoadFolders());
+    final photoBloc = PhotoBloc(photoRepository: _PhotoRepository(photos));
+    await tester.pumpWidget(_dialogHarness(
+      concepts: concepts,
+      folderBloc: folderBloc,
+      photoBloc: photoBloc,
+      photos: photos,
+    ));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('add-to-new-concept')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('new-concept-title')),
+      'Night portraits',
+    );
+    await tester.tap(find.byKey(const Key('confirm-new-concept')));
+    await tester.pumpAndSettle();
+
+    final created = (await concepts.getConcepts()).single;
+    expect(created.title, 'Night portraits');
+    expect(created.shortBrief, isEmpty);
+    expect(created.shootNotes, isEmpty);
+    expect(
+      (await concepts.getReferences(created.id))
+          .map((reference) => reference.photoId),
+      containsAll(<String>['one', 'two']),
+    );
   });
 
   test('transactional stores leave no partial destination updates on failure',
@@ -364,6 +426,11 @@ Widget _dialogHarness({
         child: MultiBlocProvider(
           providers: [
             BlocProvider<FolderBloc>.value(value: folderBloc),
+            BlocProvider(
+              create: (_) => CategoryBloc(
+                categoryRepository: _CategoryRepository(const []),
+              )..add(LoadCategories()),
+            ),
             BlocProvider<PhotoBloc>.value(value: photoBloc),
           ],
           child: Builder(
@@ -394,4 +461,24 @@ class _FolderRepository implements FolderRepository {
 
   @override
   Future<void> updateFolder(Folder folder) async {}
+}
+
+class _CategoryRepository implements CategoryRepository {
+  _CategoryRepository(this.categories);
+
+  final List<Category> categories;
+
+  @override
+  Future<void> addCategory(Category category) async => categories.add(category);
+
+  @override
+  Future<void> deleteCategory(String id) async =>
+      categories.removeWhere((category) => category.id == id);
+
+  @override
+  Future<List<Category>> getCategories() async =>
+      List<Category>.from(categories);
+
+  @override
+  Future<void> updateCategory(Category category) async {}
 }

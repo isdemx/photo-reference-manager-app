@@ -28,6 +28,7 @@ void main() {
                 onUpload: () {},
                 onAllPhotos: () {},
                 onCollages: () {},
+                onConcepts: () {},
                 onTags: () {},
                 onSettings: () {},
                 title: 'Collages',
@@ -73,5 +74,6 @@ void main() {
     await tester.dragFrom(center, const Offset(50, 0));
     await tester.pump();
     expect(sliderChanges, greaterThan(0));
+    expect(find.byKey(const Key('macos-concepts-action')), findsOneWidget);
   });
 }

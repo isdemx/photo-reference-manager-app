@@ -264,6 +264,7 @@ class _AllTagsScreenState extends State<AllTagsScreen> {
           ),
           onAllPhotos: () => Navigator.pushNamed(context, '/all_photos'),
           onCollages: () => Navigator.pushNamed(context, '/my_collages'),
+          onConcepts: () => Navigator.pushNamed(context, '/concepts'),
           onTags: () {},
           onSettings: _openSettings,
           title: 'Tags',
@@ -290,6 +291,8 @@ class _AllTagsScreenState extends State<AllTagsScreen> {
                           Navigator.pushNamed(context, '/all_photos'),
                       onCollages: () =>
                           Navigator.pushNamed(context, '/my_collages'),
+                      onConcepts: () =>
+                          Navigator.pushNamed(context, '/concepts'),
                       onTags: () {},
                     )
                   : const SizedBox.shrink(),

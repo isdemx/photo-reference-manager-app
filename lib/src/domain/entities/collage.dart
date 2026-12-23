@@ -248,6 +248,11 @@ class CollageItem extends HiveObject {
   @HiveField(23)
   bool flipX;
 
+  /// Stable Gallery identity for embedded Concept canvases. Legacy collages
+  /// can keep this null and continue resolving their items by file name.
+  @HiveField(24)
+  String? photoId;
+
   CollageItem({
     required this.fileName,
     required this.offsetX,
@@ -273,6 +278,7 @@ class CollageItem extends HiveObject {
     this.contrast = 1.0,
     this.opacity = 1.0,
     this.flipX = false,
+    this.photoId,
   });
 
   factory CollageItem.fromJson(Map<String, dynamic> json) => CollageItem(
@@ -306,6 +312,7 @@ class CollageItem extends HiveObject {
         contrast: (json['contrast'] as num?)?.toDouble() ?? 1.0,
         opacity: (json['opacity'] as num?)?.toDouble() ?? 1.0,
         flipX: (json['flipX'] as bool?) ?? false,
+        photoId: json['photoId'] as String?,
       );
 
   Map<String, dynamic> toJson() => {
@@ -333,6 +340,7 @@ class CollageItem extends HiveObject {
         'contrast': contrast,
         'opacity': opacity,
         'flipX': flipX,
+        'photoId': photoId,
       };
 }
 
@@ -418,6 +426,12 @@ class Collage extends HiveObject {
   @HiveField(13)
   List<CollageTextItem>? textItems;
 
+  @HiveField(14)
+  String? backgroundTextureId;
+
+  @HiveField(15)
+  double? backgroundTextureOpacity;
+
   Collage(
       {required this.id,
       required this.title,
@@ -432,7 +446,9 @@ class Collage extends HiveObject {
       this.canvasScale,
       this.viewZones,
       this.drawingStrokes,
-      this.textItems});
+      this.textItems,
+      this.backgroundTextureId,
+      this.backgroundTextureOpacity});
 
   factory Collage.fromJson(Map<String, dynamic> json) => Collage(
         id: json['id'],
@@ -461,6 +477,9 @@ class Collage extends HiveObject {
         textItems: (json['textItems'] as List<dynamic>?)
             ?.map((e) => CollageTextItem.fromJson(e))
             .toList(),
+        backgroundTextureId: json['backgroundTextureId'] as String?,
+        backgroundTextureOpacity:
+            (json['backgroundTextureOpacity'] as num?)?.toDouble(),
       );
 
   Map<String, dynamic> toJson() => {
@@ -478,5 +497,7 @@ class Collage extends HiveObject {
         'viewZones': viewZones?.map((e) => e.toJson()).toList(),
         'drawingStrokes': drawingStrokes?.map((e) => e.toJson()).toList(),
         'textItems': textItems?.map((e) => e.toJson()).toList(),
+        'backgroundTextureId': backgroundTextureId,
+        'backgroundTextureOpacity': backgroundTextureOpacity,
       };
 }

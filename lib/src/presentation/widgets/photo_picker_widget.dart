@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,7 +8,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:iconsax/iconsax.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:image_size_getter/file_input.dart';
-import 'package:image_size_getter/image_size_getter.dart';
+import 'package:image_size_getter/image_size_getter.dart' hide Size;
 import 'package:path/path.dart' as p;
 
 import 'package:photographers_reference_app/src/domain/entities/folder.dart';
@@ -65,14 +66,102 @@ class PhotoPickResult {
   });
 }
 
+class DraggablePhotoPickerSheet extends StatefulWidget {
+  const DraggablePhotoPickerSheet({
+    super.key,
+    required this.onPhotoSelected,
+    this.onMultiSelectDone,
+    this.maxWidth = 1000,
+    this.edgeOverflow = 18,
+  });
+
+  final void Function(PhotoPickResult) onPhotoSelected;
+  final void Function(List<PhotoPickResult>)? onMultiSelectDone;
+  final double maxWidth;
+  final double edgeOverflow;
+
+  @override
+  State<DraggablePhotoPickerSheet> createState() =>
+      _DraggablePhotoPickerSheetState();
+}
+
+class _DraggablePhotoPickerSheetState extends State<DraggablePhotoPickerSheet> {
+  double _horizontalOffset = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final viewportWidth = constraints.hasBoundedWidth
+            ? constraints.maxWidth
+            : MediaQuery.sizeOf(context).width;
+        final panelWidth = math.min(widget.maxWidth, viewportWidth);
+        void handleHorizontalDragUpdate(DragUpdateDetails details) {
+          setState(() {
+            _horizontalOffset = horizontalPhotoPickerOffsetAfterDrag(
+              currentOffset: _horizontalOffset,
+              dragDelta: details.delta.dx,
+              viewportWidth: viewportWidth,
+              panelWidth: panelWidth,
+              edgeOverflow: widget.edgeOverflow,
+            );
+          });
+        }
+
+        return Transform.translate(
+          key: const ValueKey('photo-picker-horizontal-transform'),
+          offset: Offset(_horizontalOffset, 0),
+          child: Center(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onHorizontalDragUpdate: handleHorizontalDragUpdate,
+              child: SizedBox(
+                width: panelWidth,
+                child: ClipRRect(
+                  borderRadius: const BorderRadius.vertical(
+                    top: Radius.circular(16),
+                  ),
+                  child: PhotoPickerWidget(
+                    onPhotoSelected: widget.onPhotoSelected,
+                    onMultiSelectDone: widget.onMultiSelectDone,
+                    onHorizontalDragUpdate: handleHorizontalDragUpdate,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+@visibleForTesting
+double horizontalPhotoPickerOffsetAfterDrag({
+  required double currentOffset,
+  required double dragDelta,
+  required double viewportWidth,
+  required double panelWidth,
+  double edgeOverflow = 18,
+}) {
+  // Keep only a narrow recoverable strip visible at either edge. When the
+  // picker is as wide as the window this allows almost 100% screen travel,
+  // instead of stopping when the picker's center reaches the window edge.
+  final visibleStrip = math.min(edgeOverflow, panelWidth);
+  final travel = (viewportWidth + panelWidth) / 2 - visibleStrip;
+  return (currentOffset + dragDelta).clamp(-travel, travel).toDouble();
+}
+
 class PhotoPickerWidget extends StatefulWidget {
   final void Function(PhotoPickResult) onPhotoSelected;
   final void Function(List<PhotoPickResult>)? onMultiSelectDone;
+  final GestureDragUpdateCallback? onHorizontalDragUpdate;
 
   const PhotoPickerWidget({
     super.key,
     required this.onPhotoSelected,
     this.onMultiSelectDone,
+    this.onHorizontalDragUpdate,
   });
 
   @override
@@ -98,6 +187,10 @@ class _PhotoPickerWidgetState extends State<PhotoPickerWidget>
 
   /// По умолчанию скрываем фото/теги с "Not Ref"
   bool _showNotRef = false;
+
+  /// Репозиторий отдаёт новые фото первыми. ASC разворачивает только текущий
+  /// отфильтрованный результат, не меняя порядок фотографий в хранилище.
+  bool _sortDescending = true;
 
   bool _multiSelect = false;
   final List<Photo> _selectedPhotos = [];
@@ -185,209 +278,274 @@ class _PhotoPickerWidgetState extends State<PhotoPickerWidget>
                   child: Scaffold(
                     appBar: AppBar(
                       title: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
                         onTap: () =>
                             setState(() => _filtersOpen = !_filtersOpen),
-                        child: Wrap(
-                          spacing: isMobile ? 4 : 8,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            if (!isMobile) ...[
-                              Icon(Icons.filter_list,
-                                  color: appColors.subtle, size: 18),
-                              Text(
-                                'Filters',
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .bodyMedium
-                                    ?.copyWith(color: appColors.text),
-                              ),
-                            ],
-                            Container(
-                              padding: EdgeInsets.symmetric(
-                                horizontal: isMobile ? 6 : 8,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: appColors.surfaceAlt
-                                    .withValues(alpha: 0.92),
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(color: appColors.border),
-                              ),
-                              child: Icon(
-                                _filtersOpen
-                                    ? Icons.keyboard_arrow_up
-                                    : Icons.keyboard_arrow_down,
-                                color: appColors.subtle,
-                                size: 16,
-                              ),
-                            ),
-                            if (!isMobile) const SizedBox(width: 8),
-                            DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: appColors.surfaceAlt
-                                    .withValues(alpha: 0.92),
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(color: appColors.border),
-                              ),
-                              child: ToggleButtons(
-                                isSelected: [
-                                  _tagLogicAnd == false,
-                                  _tagLogicAnd
-                                ],
-                                onPressed: (index) {
-                                  setState(() => _tagLogicAnd = index == 1);
-                                },
-                                borderRadius: BorderRadius.circular(12),
-                                borderColor: Colors.transparent,
-                                selectedBorderColor: Colors.transparent,
-                                fillColor:
-                                    appColors.text.withValues(alpha: 0.9),
-                                color: appColors.subtle,
-                                selectedColor: appColors.canvas,
-                                constraints: const BoxConstraints(
-                                  minHeight: 24,
-                                  minWidth: 30,
-                                ),
-                                children: const [
-                                  Padding(
-                                    padding:
-                                        EdgeInsets.symmetric(horizontal: 8),
-                                    child: Text('OR',
-                                        style: TextStyle(fontSize: 11)),
-                                  ),
-                                  Padding(
-                                    padding:
-                                        EdgeInsets.symmetric(horizontal: 8),
-                                    child: Text('AND',
-                                        style: TextStyle(fontSize: 11)),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            RawChip(
-                              label: const Text('Not Ref'),
-                              selected: _showNotRef,
-                              showCheckmark: false,
-                              avatar: _showNotRef
-                                  ? const Padding(
-                                      padding:
-                                          EdgeInsets.only(left: 2, right: 2),
-                                      child: Icon(
-                                        Icons.check,
-                                        size: 12,
-                                        color: Colors.white,
-                                        shadows: [
-                                          Shadow(
-                                            color: Color(0x66000000),
-                                            blurRadius: 2,
-                                            offset: Offset(0, 1),
-                                          ),
-                                          Shadow(
-                                            color: Color(0x44000000),
-                                            blurRadius: 6,
-                                            offset: Offset(0, 0),
-                                          ),
-                                        ],
+                        onHorizontalDragUpdate: widget.onHorizontalDragUpdate,
+                        child: SizedBox(
+                          width: double.infinity,
+                          child: Wrap(
+                            spacing: isMobile ? 4 : 8,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              if (!isMobile) ...[
+                                if (widget.onHorizontalDragUpdate != null)
+                                  Tooltip(
+                                    message: 'Drag picker horizontally',
+                                    child: Icon(
+                                      Icons.swap_horiz,
+                                      key: const ValueKey(
+                                        'photo-picker-horizontal-drag-handle',
                                       ),
-                                    )
-                                  : null,
-                              onSelected: (_) {
-                                setState(() {
-                                  _showNotRef = !_showNotRef;
-                                });
-                              },
-                              selectedColor: const Color(0xFFC86565),
-                              backgroundColor: const Color(0xFFB98989),
-                              labelStyle: const TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.bold,
-                                fontSize: 11,
+                                      color: appColors.subtle,
+                                      size: 18,
+                                    ),
+                                  ),
+                                Icon(Icons.filter_list,
+                                    color: appColors.subtle, size: 18),
+                                Text(
+                                  'Filters',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodyMedium
+                                      ?.copyWith(color: appColors.text),
+                                ),
+                              ],
+                              Container(
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: isMobile ? 6 : 8,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: appColors.surfaceAlt
+                                      .withValues(alpha: 0.92),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: appColors.border),
+                                ),
+                                child: Icon(
+                                  _filtersOpen
+                                      ? Icons.keyboard_arrow_up
+                                      : Icons.keyboard_arrow_down,
+                                  color: appColors.subtle,
+                                  size: 16,
+                                ),
                               ),
-                              visualDensity: const VisualDensity(
-                                horizontal: -2,
-                                vertical: -2,
+                              if (!isMobile) const SizedBox(width: 8),
+                              DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: appColors.surfaceAlt
+                                      .withValues(alpha: 0.92),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: appColors.border),
+                                ),
+                                child: ToggleButtons(
+                                  isSelected: [
+                                    _tagLogicAnd == false,
+                                    _tagLogicAnd
+                                  ],
+                                  onPressed: (index) {
+                                    setState(() => _tagLogicAnd = index == 1);
+                                  },
+                                  borderRadius: BorderRadius.circular(12),
+                                  borderColor: Colors.transparent,
+                                  selectedBorderColor: Colors.transparent,
+                                  fillColor:
+                                      appColors.text.withValues(alpha: 0.9),
+                                  color: appColors.subtle,
+                                  selectedColor: appColors.canvas,
+                                  constraints: const BoxConstraints(
+                                    minHeight: 24,
+                                    minWidth: 30,
+                                  ),
+                                  children: const [
+                                    Padding(
+                                      padding:
+                                          EdgeInsets.symmetric(horizontal: 8),
+                                      child: Text('OR',
+                                          style: TextStyle(fontSize: 11)),
+                                    ),
+                                    Padding(
+                                      padding:
+                                          EdgeInsets.symmetric(horizontal: 8),
+                                      child: Text('AND',
+                                          style: TextStyle(fontSize: 11)),
+                                    ),
+                                  ],
+                                ),
                               ),
-                              shape: const StadiumBorder(),
-                              materialTapTargetSize:
-                                  MaterialTapTargetSize.shrinkWrap,
-                              padding: EdgeInsets.symmetric(
-                                horizontal: isMobile ? 4 : 6,
-                                vertical: 0,
-                              ),
-                              labelPadding: EdgeInsets.only(
-                                right: isMobile ? 4 : 6,
-                              ),
-                            ),
-                            DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: appColors.surfaceAlt
-                                    .withValues(alpha: 0.92),
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(color: appColors.border),
-                              ),
-                              child: ToggleButtons(
-                                isSelected: [
-                                  _layoutMode == _PickerLayoutMode.grid,
-                                  _layoutMode == _PickerLayoutMode.masonry,
-                                ],
-                                onPressed: (index) {
+                              RawChip(
+                                label: const Text('Not Ref'),
+                                selected: _showNotRef,
+                                showCheckmark: false,
+                                avatar: _showNotRef
+                                    ? const Padding(
+                                        padding:
+                                            EdgeInsets.only(left: 2, right: 2),
+                                        child: Icon(
+                                          Icons.check,
+                                          size: 12,
+                                          color: Colors.white,
+                                          shadows: [
+                                            Shadow(
+                                              color: Color(0x66000000),
+                                              blurRadius: 2,
+                                              offset: Offset(0, 1),
+                                            ),
+                                            Shadow(
+                                              color: Color(0x44000000),
+                                              blurRadius: 6,
+                                              offset: Offset(0, 0),
+                                            ),
+                                          ],
+                                        ),
+                                      )
+                                    : null,
+                                onSelected: (_) {
                                   setState(() {
-                                    _layoutMode = index == 0
-                                        ? _PickerLayoutMode.grid
-                                        : _PickerLayoutMode.masonry;
+                                    _showNotRef = !_showNotRef;
                                   });
                                 },
-                                borderRadius: BorderRadius.circular(12),
-                                borderColor: Colors.transparent,
-                                selectedBorderColor: Colors.transparent,
-                                fillColor:
-                                    appColors.text.withValues(alpha: 0.9),
-                                color: appColors.subtle,
-                                selectedColor: appColors.canvas,
-                                constraints: const BoxConstraints(
-                                  minHeight: 24,
-                                  minWidth: 30,
+                                selectedColor: const Color(0xFFC86565),
+                                backgroundColor: const Color(0xFFB98989),
+                                labelStyle: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 11,
                                 ),
-                                children: const [
-                                  Padding(
-                                    padding:
-                                        EdgeInsets.symmetric(horizontal: 6),
-                                    child: Icon(Icons.grid_on, size: 14),
-                                  ),
-                                  Padding(
-                                    padding:
-                                        EdgeInsets.symmetric(horizontal: 6),
-                                    child: Icon(Icons.view_agenda, size: 14),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            if (isMobile)
-                              IconButton(
-                                onPressed: () =>
-                                    setState(() => _selectedTagIds.clear()),
-                                icon: Icon(Icons.clear,
-                                    size: 16, color: appColors.subtle),
-                                tooltip: 'Clear',
-                                padding: EdgeInsets.zero,
-                                constraints: const BoxConstraints(
-                                  minWidth: 30,
-                                  minHeight: 30,
+                                visualDensity: const VisualDensity(
+                                  horizontal: -2,
+                                  vertical: -2,
                                 ),
-                              )
-                            else
-                              TextButton.icon(
-                                onPressed: () =>
-                                    setState(() => _selectedTagIds.clear()),
-                                icon: Icon(Icons.clear,
-                                    size: 14, color: appColors.subtle),
-                                label: Text(
-                                  'Clear',
-                                  style: TextStyle(
-                                      color: appColors.subtle, fontSize: 11),
+                                shape: const StadiumBorder(),
+                                materialTapTargetSize:
+                                    MaterialTapTargetSize.shrinkWrap,
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: isMobile ? 4 : 6,
+                                  vertical: 0,
+                                ),
+                                labelPadding: EdgeInsets.only(
+                                  right: isMobile ? 4 : 6,
                                 ),
                               ),
-                          ],
+                              Tooltip(
+                                message: _sortDescending
+                                    ? 'Newest first'
+                                    : 'Oldest first',
+                                child: TextButton.icon(
+                                  key: const ValueKey(
+                                    'photo-picker-sort-direction',
+                                  ),
+                                  onPressed: () {
+                                    setState(() {
+                                      _sortDescending = !_sortDescending;
+                                      if (_viewerMode && photos.isNotEmpty) {
+                                        _viewerIndex =
+                                            photos.length - 1 - _viewerIndex;
+                                      }
+                                    });
+                                  },
+                                  style: TextButton.styleFrom(
+                                    minimumSize: const Size(0, 24),
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                    padding: EdgeInsets.symmetric(
+                                      horizontal: isMobile ? 6 : 8,
+                                      vertical: 2,
+                                    ),
+                                    foregroundColor: appColors.text,
+                                    backgroundColor: appColors.surfaceAlt
+                                        .withValues(alpha: 0.92),
+                                    shape: StadiumBorder(
+                                      side: BorderSide(color: appColors.border),
+                                    ),
+                                    textStyle: const TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w600,
+                                      letterSpacing: 0.35,
+                                    ),
+                                  ),
+                                  icon: Icon(
+                                    _sortDescending
+                                        ? Icons.arrow_downward
+                                        : Icons.arrow_upward,
+                                    size: 13,
+                                  ),
+                                  label: Text(
+                                    _sortDescending ? 'DESC' : 'ASC',
+                                  ),
+                                ),
+                              ),
+                              DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: appColors.surfaceAlt
+                                      .withValues(alpha: 0.92),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: appColors.border),
+                                ),
+                                child: ToggleButtons(
+                                  isSelected: [
+                                    _layoutMode == _PickerLayoutMode.grid,
+                                    _layoutMode == _PickerLayoutMode.masonry,
+                                  ],
+                                  onPressed: (index) {
+                                    setState(() {
+                                      _layoutMode = index == 0
+                                          ? _PickerLayoutMode.grid
+                                          : _PickerLayoutMode.masonry;
+                                    });
+                                  },
+                                  borderRadius: BorderRadius.circular(12),
+                                  borderColor: Colors.transparent,
+                                  selectedBorderColor: Colors.transparent,
+                                  fillColor:
+                                      appColors.text.withValues(alpha: 0.9),
+                                  color: appColors.subtle,
+                                  selectedColor: appColors.canvas,
+                                  constraints: const BoxConstraints(
+                                    minHeight: 24,
+                                    minWidth: 30,
+                                  ),
+                                  children: const [
+                                    Padding(
+                                      padding:
+                                          EdgeInsets.symmetric(horizontal: 6),
+                                      child: Icon(Icons.grid_on, size: 14),
+                                    ),
+                                    Padding(
+                                      padding:
+                                          EdgeInsets.symmetric(horizontal: 6),
+                                      child: Icon(Icons.view_agenda, size: 14),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              if (isMobile)
+                                IconButton(
+                                  onPressed: () =>
+                                      setState(() => _selectedTagIds.clear()),
+                                  icon: Icon(Icons.clear,
+                                      size: 16, color: appColors.subtle),
+                                  tooltip: 'Clear',
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 30,
+                                    minHeight: 30,
+                                  ),
+                                )
+                              else
+                                TextButton.icon(
+                                  onPressed: () =>
+                                      setState(() => _selectedTagIds.clear()),
+                                  icon: Icon(Icons.clear,
+                                      size: 14, color: appColors.subtle),
+                                  label: Text(
+                                    'Clear',
+                                    style: TextStyle(
+                                        color: appColors.subtle, fontSize: 11),
+                                  ),
+                                ),
+                            ],
+                          ),
                         ),
                       ),
                       actions: _multiSelect
@@ -819,7 +977,10 @@ class _PhotoPickerWidgetState extends State<PhotoPickerWidget>
       }
     }
 
-    return photos;
+    return orderPhotoPickerItems(
+      photos,
+      descending: _sortDescending,
+    );
   }
 
   _VideoThumbUi _ensureVideoUi(Photo photo) {
@@ -1019,6 +1180,15 @@ class _PhotoPickerWidgetState extends State<PhotoPickerWidget>
   void dispose() {
     super.dispose();
   }
+}
+
+@visibleForTesting
+List<T> orderPhotoPickerItems<T>(
+  Iterable<T> source, {
+  required bool descending,
+}) {
+  final items = source.toList(growable: false);
+  return descending ? items : items.reversed.toList(growable: false);
 }
 
 enum _PickerLayoutMode { grid, masonry }

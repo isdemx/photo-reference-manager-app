@@ -1,12 +1,18 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:photographers_reference_app/src/domain/entities/category.dart';
 import 'package:photographers_reference_app/src/domain/entities/concept.dart';
 import 'package:photographers_reference_app/src/domain/entities/folder.dart';
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 import 'package:photographers_reference_app/src/domain/repositories/concept_repository.dart';
 import 'package:photographers_reference_app/src/domain/repositories/photo_repository.dart';
+import 'package:photographers_reference_app/src/presentation/bloc/category_bloc.dart';
 import 'package:photographers_reference_app/src/presentation/bloc/folder_bloc.dart';
 import 'package:photographers_reference_app/src/presentation/bloc/photo_bloc.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/add_folder_dialog.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 /// The outcome is deliberately small: callers only need to refresh when a
@@ -24,6 +30,8 @@ class AddToDestinationResult {
 }
 
 enum AddDestinationKind { folders, concepts }
+
+enum _FolderSortMode { newestFirst, alphabetical }
 
 /// Applies a fully validated destination choice. Keeping this outside the
 /// dialog makes Cancel semantics and Concept idempotency independently
@@ -116,6 +124,34 @@ class AddToDestinationCommitter {
       duplicateReferences: duplicates,
     );
   }
+
+  Future<AddToDestinationResult> createConceptWithPhotos({
+    required List<Photo> photos,
+    required String title,
+  }) async {
+    final repository = conceptRepository;
+    if (repository == null) throw StateError('Concepts are unavailable');
+    final trimmedTitle = title.trim();
+    if (trimmedTitle.isEmpty) throw ArgumentError('Concept title is required');
+    final now = DateTime.now();
+    final concept = Concept(
+      id: idFactory(),
+      title: trimmedTitle,
+      createdAt: now,
+      updatedAt: now,
+    );
+    await repository.saveConcept(concept);
+    try {
+      return await addToConcept(
+        photos: photos,
+        conceptId: concept.id,
+        tabId: null,
+      );
+    } catch (_) {
+      await repository.deleteConcept(concept.id);
+      rethrow;
+    }
+  }
 }
 
 Future<bool> showAddToDestinationDialog(
@@ -127,6 +163,7 @@ Future<bool> showAddToDestinationDialog(
   // the exact dependencies into that route so this entry works from viewer,
   // grid and embedded selection surfaces alike.
   final folderBloc = context.read<FolderBloc>();
+  final categoryBloc = context.read<CategoryBloc>();
   final photoBloc = context.read<PhotoBloc>();
   final conceptRepository = context.read<ConceptRepository>();
   final result = await showDialog<AddToDestinationResult>(
@@ -136,6 +173,7 @@ Future<bool> showAddToDestinationDialog(
       child: MultiBlocProvider(
         providers: [
           BlocProvider<FolderBloc>.value(value: folderBloc),
+          BlocProvider<CategoryBloc>.value(value: categoryBloc),
           BlocProvider<PhotoBloc>.value(value: photoBloc),
         ],
         child: _AddToDestinationDialog(photos: photos),
@@ -176,9 +214,28 @@ class _AddToDestinationDialogState extends State<_AddToDestinationDialog> {
   String? _tabId;
   final Set<String> _folderDraft = <String>{};
   bool _isSaving = false;
+  bool _groupedFolders = false;
+  String? _expandedCategoryId;
+  _FolderSortMode _folderSortMode = _FolderSortMode.newestFirst;
 
   ConceptRepository? get _conceptRepository =>
       context.read<ConceptRepository>();
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_restoreFolderView());
+  }
+
+  Future<void> _restoreFolderView() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      _groupedFolders = prefs.getBool('groupedView') ?? false;
+      final stored = prefs.getString('expandedCategory');
+      _expandedCategoryId = stored == null || stored.isEmpty ? null : stored;
+    });
+  }
 
   List<T> _filterAndSort<T>(
       List<T> values, String Function(T) label, String Function(T) id) {
@@ -204,6 +261,16 @@ class _AddToDestinationDialogState extends State<_AddToDestinationDialog> {
             ? _filterAndSort(List<Folder>.from(folderState.folders),
                 (folder) => folder.name, (folder) => folder.id)
             : <Folder>[];
+        if (_folderSortMode == _FolderSortMode.newestFirst) {
+          folders.sort((a, b) => b.dateCreated.compareTo(a.dateCreated));
+        }
+        final categoryState = context.watch<CategoryBloc>().state;
+        final categories = categoryState is CategoryLoaded
+            ? List<Category>.from(categoryState.categories)
+            : <Category>[];
+        categories.sort(
+          (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+        );
         return FutureBuilder<List<Concept>>(
           future: _conceptRepository?.getConcepts() ??
               Future.value(const <Concept>[]),
@@ -249,7 +316,15 @@ class _AddToDestinationDialogState extends State<_AddToDestinationDialog> {
                     const SizedBox(height: 8),
                     Flexible(
                       child: _kind == AddDestinationKind.folders
-                          ? _buildFolders(folders)
+                          ? Column(
+                              children: [
+                                _buildFolderToolbar(),
+                                const SizedBox(height: 4),
+                                Expanded(
+                                  child: _buildFolders(folders, categories),
+                                ),
+                              ],
+                            )
                           : _buildConcepts(concepts),
                     ),
                     const SizedBox(height: 8),
@@ -283,56 +358,161 @@ class _AddToDestinationDialogState extends State<_AddToDestinationDialog> {
       ? _folderDraft.isNotEmpty
       : _conceptId != null && _conceptRepository != null;
 
-  Widget _buildFolders(List<Folder> folders) {
+  Widget _buildFolderToolbar() {
+    return Row(
+      children: [
+        IconButton(
+          key: const Key('add-to-new-folder'),
+          tooltip: 'Create New Folder',
+          onPressed: _isSaving
+              ? null
+              : () => showDialog<void>(
+                    context: context,
+                    builder: (_) => const AddFolderDialog(),
+                  ),
+          icon: const Icon(Icons.add_circle_outline),
+        ),
+        IconButton(
+          key: const Key('add-to-folder-view-mode'),
+          tooltip: _groupedFolders
+              ? 'Show plain folder list'
+              : 'Group folders by category',
+          onPressed: _isSaving
+              ? null
+              : () async {
+                  setState(() => _groupedFolders = !_groupedFolders);
+                  final prefs = await SharedPreferences.getInstance();
+                  await prefs.setBool('groupedView', _groupedFolders);
+                },
+          icon: Icon(
+            _groupedFolders
+                ? Icons.view_list_outlined
+                : Icons.category_outlined,
+          ),
+        ),
+        const Spacer(),
+        PopupMenuButton<_FolderSortMode>(
+          key: const Key('add-to-folder-sort'),
+          tooltip: 'Sort folders',
+          initialValue: _folderSortMode,
+          onSelected: (value) => setState(() => _folderSortMode = value),
+          itemBuilder: (_) => const [
+            PopupMenuItem(
+              value: _FolderSortMode.newestFirst,
+              child: Text('Newest first'),
+            ),
+            PopupMenuItem(
+              value: _FolderSortMode.alphabetical,
+              child: Text('A-Z'),
+            ),
+          ],
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+            child: Text(
+              _folderSortMode == _FolderSortMode.newestFirst ? 'Newest' : 'A-Z',
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildFolders(List<Folder> folders, List<Category> categories) {
     if (folders.isEmpty) return const Center(child: Text('No folders found'));
+    if (_groupedFolders) {
+      final categoryNames = <String, String>{
+        for (final category in categories) category.id: category.name,
+      };
+      final grouped = <String, List<Folder>>{};
+      for (final folder in folders) {
+        grouped.putIfAbsent(folder.categoryId, () => <Folder>[]).add(folder);
+      }
+      final categoryIds = grouped.keys.toList()
+        ..sort((a, b) => (categoryNames[a] ?? 'Other')
+            .toLowerCase()
+            .compareTo((categoryNames[b] ?? 'Other').toLowerCase()));
+      return ListView(
+        children: [
+          for (final categoryId in categoryIds)
+            ExpansionTile(
+              key: Key('add-to-category-$categoryId'),
+              title: Text(categoryNames[categoryId] ?? 'Other'),
+              initiallyExpanded: _expandedCategoryId == categoryId,
+              onExpansionChanged: (expanded) async {
+                setState(() {
+                  _expandedCategoryId = expanded ? categoryId : null;
+                });
+                final prefs = await SharedPreferences.getInstance();
+                await prefs.setString(
+                  'expandedCategory',
+                  _expandedCategoryId ?? '',
+                );
+              },
+              children: [
+                for (final folder in grouped[categoryId]!)
+                  _buildFolderTile(folder),
+              ],
+            ),
+        ],
+      );
+    }
     return ListView.builder(
       shrinkWrap: true,
       itemCount: folders.length,
-      itemBuilder: (context, index) {
-        final folder = folders[index];
-        return CheckboxListTile(
-          key: Key('add-to-folder-${folder.id}'),
-          dense: true,
-          title: Text(folder.name),
-          value: _folderDraft.contains(folder.id),
-          onChanged: (selected) => setState(() {
-            if (selected ?? false) {
-              _folderDraft.add(folder.id);
-            } else {
-              _folderDraft.remove(folder.id);
-            }
-          }),
-        );
-      },
+      itemBuilder: (context, index) => _buildFolderTile(folders[index]),
     );
   }
+
+  Widget _buildFolderTile(Folder folder) => CheckboxListTile(
+        key: Key('add-to-folder-${folder.id}'),
+        dense: true,
+        title: Text(folder.name),
+        value: _folderDraft.contains(folder.id),
+        onChanged: (selected) => setState(() {
+          if (selected ?? false) {
+            _folderDraft.add(folder.id);
+          } else {
+            _folderDraft.remove(folder.id);
+          }
+        }),
+      );
 
   Widget _buildConcepts(List<Concept> concepts) {
     if (_conceptRepository == null) {
       return const Center(child: Text('Concepts are unavailable'));
     }
-    if (concepts.isEmpty) return const Center(child: Text('No Concepts found'));
     final selected =
         concepts.where((concept) => concept.id == _conceptId).firstOrNull;
     return Column(
       children: [
-        Expanded(
-          child: ListView.builder(
-            itemCount: concepts.length,
-            itemBuilder: (context, index) {
-              final concept = concepts[index];
-              return CheckboxListTile(
-                key: Key('add-to-concept-${concept.id}'),
-                dense: true,
-                title: Text(concept.title),
-                value: concept.id == _conceptId,
-                onChanged: (_) => setState(() {
-                  _conceptId = concept.id;
-                  _tabId = null; // Never infer current/last-active tab.
-                }),
-              );
-            },
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            key: const Key('add-to-new-concept'),
+            onPressed: _isSaving ? null : _createConcept,
+            icon: const Icon(Icons.add),
+            label: const Text('New Concept'),
           ),
+        ),
+        Expanded(
+          child: concepts.isEmpty
+              ? const Center(child: Text('No Concepts found'))
+              : ListView.builder(
+                  itemCount: concepts.length,
+                  itemBuilder: (context, index) {
+                    final concept = concepts[index];
+                    return CheckboxListTile(
+                      key: Key('add-to-concept-${concept.id}'),
+                      dense: true,
+                      title: Text(concept.title),
+                      value: concept.id == _conceptId,
+                      onChanged: (_) => setState(() {
+                        _conceptId = concept.id;
+                        _tabId = null; // Never infer current/last-active tab.
+                      }),
+                    );
+                  },
+                ),
         ),
         if (selected != null)
           FutureBuilder<List<ConceptTab>>(
@@ -360,6 +540,60 @@ class _AddToDestinationDialogState extends State<_AddToDestinationDialog> {
           ),
       ],
     );
+  }
+
+  Future<void> _createConcept() async {
+    var title = '';
+    final requestedTitle = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('New Concept'),
+        content: TextField(
+          key: const Key('new-concept-title'),
+          autofocus: true,
+          textCapitalization: TextCapitalization.sentences,
+          decoration: const InputDecoration(hintText: 'Concept name'),
+          onChanged: (value) => title = value,
+          onSubmitted: (value) {
+            final trimmed = value.trim();
+            if (trimmed.isNotEmpty) Navigator.of(dialogContext).pop(trimmed);
+          },
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const Key('confirm-new-concept'),
+            onPressed: () {
+              final trimmed = title.trim();
+              if (trimmed.isNotEmpty) Navigator.of(dialogContext).pop(trimmed);
+            },
+            child: const Text('Create'),
+          ),
+        ],
+      ),
+    );
+    if (requestedTitle == null || !mounted) return;
+    setState(() => _isSaving = true);
+    try {
+      final result = await AddToDestinationCommitter(
+        photoRepository: context.read<PhotoBloc>().photoRepository,
+        conceptRepository: _conceptRepository,
+        idFactory: const Uuid().v4,
+      ).createConceptWithPhotos(
+        photos: widget.photos,
+        title: requestedTitle,
+      );
+      if (mounted) Navigator.of(context).pop(result);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _isSaving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not create the Concept.')),
+      );
+    }
   }
 
   Future<void> _commit() async {

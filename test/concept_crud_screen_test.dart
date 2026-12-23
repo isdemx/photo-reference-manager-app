@@ -114,6 +114,44 @@ void main() {
       expect(find.text('A study in stillness'), findsOneWidget);
     });
 
+    testWidgets('long press deletes a Concept only after confirmation',
+        (tester) async {
+      final concepts = InMemoryConceptRepository();
+      final now = DateTime(2026, 10, 10);
+      const conceptId = 'delete-me';
+      await concepts.saveConcept(Concept(
+        id: conceptId,
+        title: 'Delete me',
+        createdAt: now,
+        updatedAt: now,
+      ));
+
+      await tester
+          .pumpWidget(_app(concepts: concepts, photos: _TestPhotoRepository()));
+      await tester.pumpAndSettle();
+
+      final card = find.byKey(const Key('concept-card-delete-me'));
+      await tester.longPress(card);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('delete-concept-dialog')), findsOneWidget);
+      expect(find.textContaining('Photos in Gallery will not be deleted.'),
+          findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('cancel-delete-concept')));
+      await tester.pumpAndSettle();
+      expect(await concepts.getConcept(conceptId), isNotNull);
+      expect(card, findsOneWidget);
+
+      await tester.longPress(card);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm-delete-concept')));
+      await tester.pumpAndSettle();
+
+      expect(await concepts.getConcept(conceptId), isNull);
+      expect(card, findsNothing);
+      expect(find.text('Concept deleted.'), findsOneWidget);
+    });
+
     testWidgets('embedded create action stays above the bottom safe area',
         (tester) async {
       final concepts = InMemoryConceptRepository();

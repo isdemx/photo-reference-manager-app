@@ -52,6 +52,9 @@ abstract final class ConceptHiveTypeIds {
   static const int shootMemoBlock = 208;
   static const int managedMediaAsset = 209;
   static const int cameraPreferences = 210;
+  static const int memoTemplate = 211;
+  static const int checklistTemplate = 212;
+  static const int conceptChecklistItem = 213;
 
   static const Set<int> all = <int>{
     concept,
@@ -64,6 +67,9 @@ abstract final class ConceptHiveTypeIds {
     shootMemoBlock,
     managedMediaAsset,
     cameraPreferences,
+    memoTemplate,
+    checklistTemplate,
+    conceptChecklistItem,
   };
 }
 
@@ -78,6 +84,9 @@ abstract final class ConceptHiveBoxes {
   static const String shootMemo = 'shoot_memo';
   static const String managedMediaAssets = 'managed_media_assets';
   static const String cameraPreferences = 'camera_preferences';
+  static const String memoTemplates = 'memo_templates';
+  static const String checklistTemplates = 'memo_checklist_templates';
+  static const String conceptChecklistItems = 'concept_memo_checklist_items';
 
   /// Deterministic bootstrap order for C03. Adapters must be registered first.
   static const List<String> bootstrapOrder = <String>[
@@ -90,6 +99,9 @@ abstract final class ConceptHiveBoxes {
     shootMemo,
     managedMediaAssets,
     cameraPreferences,
+    memoTemplates,
+    checklistTemplates,
+    conceptChecklistItems,
   ];
 }
 

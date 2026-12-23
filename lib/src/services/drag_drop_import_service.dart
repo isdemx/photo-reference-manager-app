@@ -1,9 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
-import 'dart:io';
 
 import 'package:cross_file/cross_file.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 
@@ -49,6 +47,7 @@ class ImportStatus {
 }
 
 typedef ImportCompletionHandler = Future<void> Function(List<Photo> photos);
+typedef ImportTextHandler = Future<void> Function(String text);
 
 class DragDropImportService {
   final StreamController<ImportStatus> _controller =
@@ -59,6 +58,10 @@ class DragDropImportService {
   bool _cancelRequested = false;
   Timer? _autoHideTimer;
   ImportCompletionHandler? _collageHandler;
+  ImportCompletionHandler? _activeCanvasHandler;
+  ImportCompletionHandler? _conceptHandler;
+  ImportTextHandler? _collageTextHandler;
+  ImportTextHandler? _activeCanvasTextHandler;
   int _lastTotal = 0;
   int _lastCompleted = 0;
   String? _lastName;
@@ -73,6 +76,55 @@ class DragDropImportService {
     if (_collageHandler == handler) {
       _collageHandler = null;
     }
+    if (_activeCanvasHandler == handler) {
+      _activeCanvasHandler = null;
+    }
+  }
+
+  /// Marks a Canvas as the explicit destination of the next clipboard/drop
+  /// import. This outlives incidental rebuilds of other mounted collages.
+  void activateCanvasHandler(ImportCompletionHandler handler) {
+    _activeCanvasHandler = handler;
+    _collageHandler = handler;
+  }
+
+  /// Registers the active Concept surface. A visible canvas takes precedence
+  /// because its handler also adds the media to the Concept references.
+  void registerConceptHandler(ImportCompletionHandler handler) {
+    _conceptHandler = handler;
+  }
+
+  void unregisterConceptHandler(ImportCompletionHandler handler) {
+    if (_conceptHandler == handler) {
+      _conceptHandler = null;
+    }
+  }
+
+  void registerCollageTextHandler(ImportTextHandler handler) {
+    _collageTextHandler = handler;
+  }
+
+  void unregisterCollageTextHandler(ImportTextHandler handler) {
+    if (_collageTextHandler == handler) {
+      _collageTextHandler = null;
+    }
+    if (_activeCanvasTextHandler == handler) {
+      _activeCanvasTextHandler = null;
+    }
+  }
+
+  void activateCanvasTextHandler(ImportTextHandler handler) {
+    _activeCanvasTextHandler = handler;
+    _collageTextHandler = handler;
+  }
+
+  /// Delivers plain clipboard text to the active canvas only. A missing
+  /// handler intentionally means that paste text is ignored by Refma's global
+  /// shortcut; editable controls retain Flutter's native paste behaviour.
+  Future<void> pasteText(String text) async {
+    final handler = _activeCanvasTextHandler ?? _collageTextHandler;
+    if (handler == null || text.trim().isEmpty) return;
+    await handler(text);
   }
 
   void importFiles({
@@ -120,7 +172,11 @@ class DragDropImportService {
 
       for (final xfile in job.files) {
         if (_cancelRequested) break;
-        final fileName = p.basename(xfile.path);
+        // Clipboard-backed XFile instances have bytes but no filesystem path.
+        // Some platforms do not expose their suggested name through XFile, so
+        // [importFileName] falls back to a PNG extension; clipboard images are
+        // normalised to PNG by the reader before arriving here.
+        final fileName = importFileName(xfile);
         _lastName = fileName;
         _emit(
           stage: ImportStage.loading,
@@ -132,16 +188,17 @@ class DragDropImportService {
         );
 
         try {
-          final bytes = await File(xfile.path).readAsBytes();
+          final bytes = await xfile.readAsBytes();
           if (bytes.isEmpty) {
             completed++;
             continue;
           }
-          final mediaType = determineMediaType(xfile.path);
+          final mediaType = determineMediaType(fileName);
           if (mediaType == 'unknown') {
             completed++;
             continue;
           }
+          if (!job.context.mounted) break;
 
           final photo = await PhotoSaveHelper.savePhoto(
             fileName: fileName,
@@ -170,8 +227,12 @@ class DragDropImportService {
         }
       }
 
-      if (importedPhotos.isNotEmpty && _collageHandler != null) {
-        await _collageHandler!(importedPhotos);
+      if (importedPhotos.isNotEmpty) {
+        final handler =
+            _activeCanvasHandler ?? _collageHandler ?? _conceptHandler;
+        if (handler != null) {
+          await handler(importedPhotos);
+        }
       }
     }
 
@@ -241,11 +302,13 @@ class DragDropImportService {
     _recentlyDropped.removeWhere(
       (_, ts) => now.difference(ts).inMilliseconds > 500,
     );
-    final last = _recentlyDropped[path];
+    final key = path.isEmpty ? '' : path;
+    if (key.isEmpty) return false;
+    final last = _recentlyDropped[key];
     if (last != null && now.difference(last).inMilliseconds < 400) {
       return true;
     }
-    _recentlyDropped[path] = now;
+    _recentlyDropped[key] = now;
     return false;
   }
 
@@ -262,4 +325,14 @@ class _ImportJob {
     required this.files,
     required this.context,
   });
+}
+
+@visibleForTesting
+String importFileName(XFile file) {
+  final name = file.name.trim();
+  if (name.isNotEmpty) return name;
+  final fromPath = p.basename(file.path);
+  return fromPath == '.' || fromPath.isEmpty
+      ? 'clipboard-import.png'
+      : fromPath;
 }

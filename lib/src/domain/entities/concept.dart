@@ -1,5 +1,6 @@
 import 'dart:collection';
 
+import 'package:photographers_reference_app/src/domain/entities/collage.dart';
 import 'package:photographers_reference_app/src/storage/concept_storage_contract.dart';
 
 /// A shoot-planning document. It deliberately has no relationship to
@@ -16,7 +17,12 @@ class Concept {
     required this.createdAt,
     required this.updatedAt,
     this.lastActiveTabKey = ConceptTabKey.all,
+    Map<String, Collage> canvasCollages = const <String, Collage>{},
+    Map<String, String> canvasSourceByTabKey = const <String, String>{},
   })  : cover = cover ?? const ConceptCover.auto(),
+        canvasCollages = Map<String, Collage>.unmodifiable(canvasCollages),
+        canvasSourceByTabKey =
+            Map<String, String>.unmodifiable(canvasSourceByTabKey),
         shootDate = shootDate == null
             ? null
             : DateTime(shootDate.year, shootDate.month, shootDate.day) {
@@ -38,6 +44,20 @@ class Concept {
   final DateTime updatedAt;
   final String lastActiveTabKey;
 
+  /// Full per-tab Canvas snapshots owned by this Concept. They are embedded
+  /// documents and never appear in the standalone Collages library.
+  final Map<String, Collage> canvasCollages;
+
+  /// A tab can reuse another tab's Canvas instead of owning a separate one.
+  /// Absent values preserve the original behaviour: named tabs own a Canvas,
+  /// while the Shot list uses the All Canvas.
+  final Map<String, String> canvasSourceByTabKey;
+
+  String canvasSourceFor(String tabKey) {
+    return canvasSourceByTabKey[tabKey] ??
+        (tabKey == ConceptTabKey.todo ? ConceptTabKey.all : tabKey);
+  }
+
   Concept copyWith({
     String? title,
     String? shortBrief,
@@ -49,6 +69,8 @@ class Concept {
     bool clearLocation = false,
     DateTime? updatedAt,
     String? lastActiveTabKey,
+    Map<String, Collage>? canvasCollages,
+    Map<String, String>? canvasSourceByTabKey,
   }) {
     return Concept(
       id: id,
@@ -61,6 +83,8 @@ class Concept {
       createdAt: createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
       lastActiveTabKey: lastActiveTabKey ?? this.lastActiveTabKey,
+      canvasCollages: canvasCollages ?? this.canvasCollages,
+      canvasSourceByTabKey: canvasSourceByTabKey ?? this.canvasSourceByTabKey,
     );
   }
 }
@@ -116,14 +140,26 @@ class ConceptReference {
     required this.photoId,
     this.tabId,
     required this.order,
+    int? tabOrder,
+    Map<String, int>? namedTabOrders,
     NormalizedFrame? frame,
     this.note,
     this.orphanedAt,
-  }) : frame = frame ?? NormalizedFrame.identity() {
+  })  : tabOrder = tabOrder ?? order,
+        namedTabOrders = Map<String, int>.unmodifiable(
+          namedTabOrders ??
+              (tabId == null
+                  ? const <String, int>{}
+                  : <String, int>{tabId: tabOrder ?? order}),
+        ),
+        frame = frame ?? NormalizedFrame.identity() {
     _requireId(id, 'id');
     _requireId(conceptId, 'conceptId');
     _requireId(photoId, 'photoId');
     if (order < 0) throw ArgumentError.value(order, 'order', 'Must be >= 0');
+    if (this.tabOrder < 0) {
+      throw ArgumentError.value(this.tabOrder, 'tabOrder', 'Must be >= 0');
+    }
   }
 
   final String id;
@@ -131,6 +167,17 @@ class ConceptReference {
   final String photoId;
   final String? tabId;
   final int order;
+
+  /// Order inside the current named tab. [order] remains the independent
+  /// order of the virtual All tab.
+  final int tabOrder;
+
+  /// Independent named-tab memberships. Legacy records expose their single
+  /// [tabId]/[tabOrder] pair through this map when first read.
+  final Map<String, int> namedTabOrders;
+
+  bool belongsToNamedTab(String id) => namedTabOrders.containsKey(id);
+  int namedTabOrder(String id) => namedTabOrders[id] ?? tabOrder;
   final NormalizedFrame frame;
   final String? note;
 
@@ -144,18 +191,28 @@ class ConceptReference {
     String? tabId,
     bool clearTabId = false,
     int? order,
+    int? tabOrder,
+    Map<String, int>? namedTabOrders,
     NormalizedFrame? frame,
     String? note,
     bool clearNote = false,
     DateTime? orphanedAt,
     bool clearOrphanedAt = false,
   }) {
+    final nextNamedTabOrders = namedTabOrders ??
+        (clearTabId
+            ? const <String, int>{}
+            : tabId != null
+                ? <String, int>{tabId: tabOrder ?? this.tabOrder}
+                : this.namedTabOrders);
     return ConceptReference(
       id: id,
       conceptId: conceptId,
       photoId: photoId,
       tabId: clearTabId ? null : (tabId ?? this.tabId),
       order: order ?? this.order,
+      tabOrder: tabOrder ?? this.tabOrder,
+      namedTabOrders: nextNamedTabOrders,
       frame: frame ?? this.frame,
       note: clearNote ? null : (note ?? this.note),
       orphanedAt: clearOrphanedAt ? null : (orphanedAt ?? this.orphanedAt),
@@ -329,13 +386,13 @@ class ConceptTodo {
   final bool isDone;
   final DateTime? completedAt;
 
-  ConceptTodo copyWith({bool? isDone, DateTime? completedAt}) {
+  ConceptTodo copyWith({int? order, bool? isDone, DateTime? completedAt}) {
     final nextIsDone = isDone ?? this.isDone;
     return ConceptTodo(
       id: id,
       conceptId: conceptId,
       referenceId: referenceId,
-      order: order,
+      order: order ?? this.order,
       isDone: nextIsDone,
       completedAt: nextIsDone ? (completedAt ?? this.completedAt) : null,
     );
@@ -503,10 +560,75 @@ class ShootMemo {
   final UnmodifiableListView<ShootMemoBlock> blocks;
 }
 
+/// Reusable content copied into a Concept memo when inserted.
+class MemoTemplate {
+  MemoTemplate({
+    required this.id,
+    required this.title,
+    required this.body,
+    required this.createdAt,
+    required this.updatedAt,
+  }) {
+    _requireId(id, 'id');
+    _requireId(title.trim(), 'title');
+  }
+
+  final String id;
+  final String title;
+  final ShootMemo body;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+}
+
+/// Reusable checklist text. Insertions become independent Concept items.
+class ChecklistTemplate {
+  ChecklistTemplate({
+    required this.id,
+    required this.text,
+    required this.createdAt,
+    required this.updatedAt,
+  }) {
+    _requireId(id, 'id');
+    _requireId(text.trim(), 'text');
+  }
+
+  final String id;
+  final String text;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+}
+
+class ConceptChecklistItem {
+  ConceptChecklistItem({
+    required this.id,
+    required this.conceptId,
+    required this.text,
+    required this.order,
+    this.isDone = false,
+    this.completedAt,
+  }) {
+    _requireId(id, 'id');
+    _requireId(conceptId, 'conceptId');
+    _requireId(text.trim(), 'text');
+    if (order < 0) throw ArgumentError.value(order, 'order', 'Must be >= 0');
+    if (!isDone && completedAt != null) {
+      throw ArgumentError('Incomplete checklist items cannot have completedAt');
+    }
+  }
+
+  final String id;
+  final String conceptId;
+  final String text;
+  final int order;
+  final bool isDone;
+  final DateTime? completedAt;
+}
+
 enum ManagedMediaOwner { conceptCover, shootMemo }
 
 class ManagedMediaAsset {
-  /// The one Shoot memo is global, so its owned media has one fixed owner ID.
+  /// Legacy global memo media used this owner ID; newer memo assets are scoped
+  /// to a template or Concept using `template_<id>` / `concept_<id>`.
   static const String globalShootMemoOwnerId = 'global';
 
   ManagedMediaAsset({

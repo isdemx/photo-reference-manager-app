@@ -3,6 +3,8 @@ import 'dart:collection';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -14,7 +16,7 @@ class VideoThumbnailCache {
   static final VideoThumbnailCache instance = VideoThumbnailCache._();
 
   final Map<String, Future<String?>> _inFlight = <String, Future<String?>>{};
-  final Queue<String> _queue = Queue<String>();
+  final Queue<_VideoThumbnailJob> _queue = Queue<_VideoThumbnailJob>();
   int _running = 0;
 
   // Жёстко ограничиваем параллелизм, чтобы не лагало при скролле.
@@ -34,11 +36,20 @@ class VideoThumbnailCache {
     if (!await file.exists()) return null;
 
     final stat = await file.stat();
-    final key = _buildKey(videoPath, stat.size, stat.modified.millisecondsSinceEpoch, timeMs, maxWidth, quality, format);
+    final key = _buildKey(
+        videoPath,
+        stat.size,
+        stat.modified.millisecondsSinceEpoch,
+        timeMs,
+        maxWidth,
+        quality,
+        format);
 
     // Если thumbnail уже существует — отдаём сразу
     final outPath = await _expectedOutputPath(key, format);
-    if (await File(outPath).exists()) return outPath;
+    final cachedFile = File(outPath);
+    if (await _isUsableThumbnail(cachedFile)) return outPath;
+    if (await cachedFile.exists()) await cachedFile.delete();
 
     // Если уже генерируем — возвращаем тот же Future
     final existing = _inFlight[key];
@@ -48,55 +59,47 @@ class VideoThumbnailCache {
     final completer = Completer<String?>();
     _inFlight[key] = completer.future;
 
-    _queue.add(key);
-    _pumpQueue(
-      keyToJob: () async {
-        final result = await _generateThumbnail(
-          videoPath: videoPath,
-          outPath: outPath,
-          timeMs: timeMs,
-          maxWidth: maxWidth,
-          quality: quality,
-          format: format,
-        );
-        return result;
-      },
-      onDone: (res) {
-        if (!completer.isCompleted) completer.complete(res);
-      },
-      onError: (e, st) {
-        if (!completer.isCompleted) completer.complete(null);
-      },
+    _queue.add(
+      _VideoThumbnailJob(
+        key: key,
+        run: () async {
+          final result = await _generateThumbnail(
+            videoPath: videoPath,
+            outPath: outPath,
+            timeMs: timeMs,
+            maxWidth: maxWidth,
+            quality: quality,
+            format: format,
+          );
+          return result;
+        },
+        completer: completer,
+      ),
     );
+    _pumpQueue();
 
     return completer.future;
   }
 
-  void _pumpQueue({
-    required Future<String?> Function() keyToJob,
-    required void Function(String? result) onDone,
-    required void Function(Object error, StackTrace st) onError,
-  }) {
-    if (_running >= maxConcurrentJobs) return;
-    if (_queue.isEmpty) return;
+  void _pumpQueue() {
+    while (_running < maxConcurrentJobs && _queue.isNotEmpty) {
+      final job = _queue.removeFirst();
+      _running++;
+      unawaited(_runJob(job));
+    }
+  }
 
-    _running++;
-    _queue.removeFirst();
-
-    () async {
-      try {
-        final res = await keyToJob();
-        onDone(res);
-      } catch (e, st) {
-        onError(e, st);
-      } finally {
-        _running--;
-        // Подхватим следующие задачи
-        if (_queue.isNotEmpty) {
-          _pumpQueue(keyToJob: keyToJob, onDone: onDone, onError: onError);
-        }
-      }
-    }();
+  Future<void> _runJob(_VideoThumbnailJob job) async {
+    try {
+      final result = await job.run();
+      if (!job.completer.isCompleted) job.completer.complete(result);
+    } catch (_) {
+      if (!job.completer.isCompleted) job.completer.complete(null);
+    } finally {
+      _inFlight.remove(job.key);
+      _running--;
+      _pumpQueue();
+    }
   }
 
   String _buildKey(
@@ -108,7 +111,8 @@ class VideoThumbnailCache {
     int quality,
     ImageFormat format,
   ) {
-    final raw = '$videoPath|$size|$modifiedMs|$timeMs|$maxWidth|$quality|${format.name}';
+    final raw =
+        '$videoPath|$size|$modifiedMs|$timeMs|$maxWidth|$quality|${format.name}';
     return md5.convert(raw.codeUnits).toString();
   }
 
@@ -129,7 +133,6 @@ class VideoThumbnailCache {
       case ImageFormat.WEBP:
         return 'webp';
       case ImageFormat.JPEG:
-      default:
         return 'jpg';
     }
   }
@@ -143,27 +146,109 @@ class VideoThumbnailCache {
     required ImageFormat format,
   }) async {
     final outFile = File(outPath);
-    if (await outFile.exists()) return outPath;
+    if (await _isUsableThumbnail(outFile)) return outPath;
+    if (await outFile.exists()) await outFile.delete();
 
-    final generated = await VideoThumbnail.thumbnailFile(
-      video: videoPath,
-      thumbnailPath: p.dirname(outPath),
-      imageFormat: format,
-      maxWidth: maxWidth,
-      quality: quality,
-      timeMs: timeMs,
+    return runVideoThumbnailFallback(
+      primary: () async {
+        final generated = await VideoThumbnail.thumbnailFile(
+          video: videoPath,
+          thumbnailPath: p.dirname(outPath),
+          imageFormat: format,
+          maxWidth: maxWidth,
+          quality: quality,
+          timeMs: timeMs,
+        );
+
+        // video_thumbnail может вернуть путь в той же папке, но имя может
+        // отличаться.
+        if (generated != null && generated != outPath) {
+          final generatedFile = File(generated);
+          if (await generatedFile.exists()) {
+            await generatedFile.copy(outPath);
+          }
+        }
+
+        final output = File(outPath);
+        return await output.exists() && await output.length() > 0
+            ? outPath
+            : null;
+      },
+      // Some macOS MOV/codecs fail in video_thumbnail with AVFoundation
+      // errors such as -11800. FFmpegKit ships with the app already, so use it
+      // after both a null result and an exception from the native decoder.
+      fallback: () => _generateThumbnailWithFfmpeg(
+        videoPath: videoPath,
+        outPath: outPath,
+        timeMs: timeMs,
+        maxWidth: maxWidth,
+        quality: quality,
+        format: format,
+      ),
     );
-
-    if (generated == null) return null;
-
-    // video_thumbnail может вернуть путь в той же папке, но имя может отличаться.
-    if (generated != outPath) {
-      final gFile = File(generated);
-      if (await gFile.exists()) {
-        await gFile.copy(outPath);
-      }
-    }
-
-    return await File(outPath).exists() ? outPath : null;
   }
+
+  Future<String?> _generateThumbnailWithFfmpeg({
+    required String videoPath,
+    required String outPath,
+    required int timeMs,
+    required int maxWidth,
+    required int quality,
+    required ImageFormat format,
+  }) async {
+    final arguments = <String>[
+      '-y',
+      '-ss',
+      (timeMs / 1000).toStringAsFixed(3),
+      '-i',
+      videoPath,
+      '-frames:v',
+      '1',
+      '-vf',
+      'scale=$maxWidth:-2:force_original_aspect_ratio=decrease',
+    ];
+    if (format == ImageFormat.JPEG) {
+      final qScale =
+          (31 - quality.clamp(0, 100) * 29 / 100).round().clamp(2, 31);
+      arguments.addAll(['-q:v', '$qScale']);
+    }
+    arguments.add(outPath);
+
+    final session = await FFmpegKit.executeWithArguments(arguments);
+    final returnCode = await session.getReturnCode();
+    if (!ReturnCode.isSuccess(returnCode)) return null;
+    final output = File(outPath);
+    return await output.exists() && await output.length() > 0 ? outPath : null;
+  }
+}
+
+Future<bool> _isUsableThumbnail(File file) async {
+  return await file.exists() && await file.length() > 0;
+}
+
+@visibleForTesting
+Future<T?> runVideoThumbnailFallback<T>({
+  required Future<T?> Function() primary,
+  required Future<T?> Function() fallback,
+}) async {
+  try {
+    final result = await primary();
+    if (result != null) return result;
+  } catch (_) {
+    // A native decoder exception is a recoverable miss. In particular,
+    // AVFoundation reports some otherwise FFmpeg-readable MOV files as -11800.
+  }
+  return fallback();
+}
+
+class _VideoThumbnailJob {
+  final String key;
+  final Future<String?> Function() run;
+  final Completer<String?> completer;
+
+  const _VideoThumbnailJob({
+    required this.key,
+    required this.run,
+    required this.completer,
+  });
 }

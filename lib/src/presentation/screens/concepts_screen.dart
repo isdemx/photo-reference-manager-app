@@ -7,16 +7,23 @@ import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:photographers_reference_app/src/domain/entities/concept.dart';
 import 'package:photographers_reference_app/src/domain/entities/photo.dart';
 import 'package:photographers_reference_app/src/domain/repositories/concept_repository.dart';
 import 'package:photographers_reference_app/src/presentation/screens/concept_detail_screen.dart';
+import 'package:photographers_reference_app/src/presentation/screens/main_screen.dart';
+import 'package:photographers_reference_app/src/presentation/screens/upload_screen.dart';
 import 'package:photographers_reference_app/src/presentation/theme/app_theme.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/concept_cover_image.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/floating_create_action.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/macos/macos_ui.dart';
+import 'package:photographers_reference_app/src/presentation/widgets/settings_dialog.dart';
 import 'package:photographers_reference_app/src/presentation/widgets/shoot_memo.dart';
 import 'package:photographers_reference_app/src/storage/concept_storage_contract.dart';
 import 'package:photographers_reference_app/src/utils/platform_utils.dart';
+import 'package:photographers_reference_app/src/services/navigation_history_service.dart';
+import 'package:photographers_reference_app/src/services/window_service.dart';
 import 'package:uuid/uuid.dart';
 
 /// C04 entry point for persisted shoot-planning Concepts.
@@ -36,8 +43,41 @@ class ConceptsScreen extends StatefulWidget {
 }
 
 class _ConceptsScreenState extends State<ConceptsScreen> {
+  static const _prefSidebarOpen = 'macos.sidebar.open';
+
   ConceptRepository? _repository;
   Future<List<Concept>>? _concepts;
+  bool _sidebarOpen = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSidebarPreference();
+  }
+
+  Future<void> _loadSidebarPreference() async {
+    final preferences = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      _sidebarOpen = preferences.getBool(_prefSidebarOpen) ?? true;
+    });
+  }
+
+  Future<void> _toggleSidebar() async {
+    final next = !_sidebarOpen;
+    setState(() => _sidebarOpen = next);
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.setBool(_prefSidebarOpen, next);
+  }
+
+  void _openSettings() {
+    showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierColor: context.appThemeColors.overlay.withValues(alpha: .7),
+      builder: (_) => const SettingsDialog(appVersion: null),
+    );
+  }
 
   @override
   void didChangeDependencies() {
@@ -70,10 +110,51 @@ class _ConceptsScreenState extends State<ConceptsScreen> {
         builder: (_) => ConceptDetailScreen(
           concept: concept,
           editorBuilder: (concept) => ConceptEditorScreen(concept: concept),
+          onCreateConcept: _openEditor,
         ),
       ),
     );
     if (mounted) _reload();
+  }
+
+  Future<void> _confirmDeleteConcept(Concept concept) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const Key('delete-concept-dialog'),
+        title: const Text('Delete Concept?'),
+        content: Text(
+          'Delete “${concept.title}” and its references? Photos in Gallery will not be deleted.',
+        ),
+        actions: [
+          TextButton(
+            key: const Key('cancel-delete-concept'),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            key: const Key('confirm-delete-concept'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    try {
+      await _repository!.deleteConcept(concept.id);
+      if (!mounted) return;
+      _reload();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Concept deleted.')),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not delete this Concept.')),
+      );
+    }
   }
 
   @override
@@ -98,6 +179,7 @@ class _ConceptsScreenState extends State<ConceptsScreen> {
             itemBuilder: (context, index) => _ConceptCard(
               concept: concepts[index],
               onTap: () => _openConcept(concepts[index]),
+              onLongPress: () => _confirmDeleteConcept(concepts[index]),
             ),
           ),
         );
@@ -118,6 +200,78 @@ class _ConceptsScreenState extends State<ConceptsScreen> {
             ),
           ),
         ],
+      );
+    }
+    if (isDesktopPlatform) {
+      final navigation = NavigationHistoryService.instance;
+      return Scaffold(
+        appBar: MacosTopBar(
+          onToggleSidebar: _toggleSidebar,
+          onOpenNewWindow: () {
+            WindowService.openWindow(
+              route: '/concepts',
+              args: const {},
+              title: 'Refma - Concepts',
+            );
+          },
+          onBack: () => navigation.goBack(context),
+          onForward: () => navigation.goForward(context),
+          canGoBack: true,
+          canGoForward: true,
+          onUpload: () => Navigator.of(context).push<void>(
+            PageRouteBuilder<void>(
+              pageBuilder: (_, __, ___) => const UploadScreen(),
+              transitionsBuilder: (_, __, ___, child) => child,
+            ),
+          ),
+          onAllPhotos: () => Navigator.pushNamed(context, '/all_photos'),
+          onCollages: () => Navigator.pushNamed(context, '/my_collages'),
+          onConcepts: () {},
+          onTags: () => Navigator.pushNamed(context, '/all_tags'),
+          onSettings: _openSettings,
+          title: 'Concepts',
+        ),
+        body: Row(
+          children: [
+            AnimatedContainer(
+              width: _sidebarOpen ? MacosSidebar.preferredWidth : 0,
+              duration: const Duration(milliseconds: 200),
+              curve: Curves.easeOut,
+              child: _sidebarOpen
+                  ? MacosSidebar(
+                      onMain: () => Navigator.of(context).pushAndRemoveUntil(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const MainScreen(),
+                        ),
+                        (_) => false,
+                      ),
+                      onAllPhotos: () =>
+                          Navigator.pushNamed(context, '/all_photos'),
+                      onCollages: () =>
+                          Navigator.pushNamed(context, '/my_collages'),
+                      onConcepts: () {},
+                      onTags: () => Navigator.pushNamed(context, '/all_tags'),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+            Expanded(
+              child: Stack(
+                children: [
+                  content,
+                  Positioned(
+                    right: 16,
+                    bottom: 16,
+                    child: FloatingCreateAction(
+                      key: const Key('create-concept'),
+                      onPressed: _openEditor,
+                      label: 'New Concept',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
       );
     }
     return Scaffold(
@@ -173,10 +327,15 @@ class _EmptyConcepts extends StatelessWidget {
 }
 
 class _ConceptCard extends StatelessWidget {
-  const _ConceptCard({required this.concept, required this.onTap});
+  const _ConceptCard({
+    required this.concept,
+    required this.onTap,
+    required this.onLongPress,
+  });
 
   final Concept concept;
   final VoidCallback onTap;
+  final VoidCallback onLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -184,6 +343,7 @@ class _ConceptCard extends StatelessWidget {
       key: Key('concept-card-${concept.id}'),
       borderRadius: BorderRadius.circular(16),
       onTap: onTap,
+      onLongPress: onLongPress,
       child: Ink(
         height: 120,
         decoration: BoxDecoration(
@@ -303,6 +463,13 @@ class _ConceptEditorScreenState extends State<ConceptEditorScreen> {
   DateTime? _shootDate;
   bool _saving = false;
   bool _created = false;
+  bool _conceptPersisted = false;
+  bool _memoDraftLoaded = false;
+  bool _memoDraftLoading = false;
+  ShootMemo _memoDraft = ShootMemo(blocks: const <ShootMemoBlock>[]);
+  List<ConceptChecklistItem> _checklistDraft = <ConceptChecklistItem>[];
+  final _originalChecklistIds = <String>{};
+  final _checklistTemplateDrafts = <String>{};
 
   bool get _isNew => widget.concept == null && !_created;
 
@@ -329,6 +496,40 @@ class _ConceptEditorScreenState extends State<ConceptEditorScreen> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _repository ??= context.read<ConceptRepository>();
+    if (!_memoDraftLoaded && !_memoDraftLoading) _loadMemoDraft();
+  }
+
+  Future<void> _loadMemoDraft() async {
+    if (_repository == null) return;
+    if (widget.concept == null) {
+      _memoDraftLoaded = true;
+      return;
+    }
+    _memoDraftLoading = true;
+    try {
+      final memo = await _repository!.getConceptMemo(_concept.id);
+      final checklist = await _repository!.getConceptChecklist(_concept.id);
+      if (!mounted) return;
+      setState(() {
+        _memoDraft = memo;
+        _checklistDraft = checklist;
+        _memoDraftLoaded = true;
+        _memoDraftLoading = false;
+        _originalChecklistIds.addAll(checklist.map((item) => item.id));
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _memoDraftLoading = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: const Text('Could not load this Concept memo.'),
+        action: SnackBarAction(
+          label: 'Retry',
+          onPressed: () => _loadMemoDraft(),
+        ),
+      ));
+    }
   }
 
   @override
@@ -337,6 +538,17 @@ class _ConceptEditorScreenState extends State<ConceptEditorScreen> {
     _brief.dispose();
     _notes.dispose();
     _location.dispose();
+    if (!_created) {
+      final draftAssetIds = _memoDraft.blocks
+          .map((block) => block.imageSource)
+          .whereType<MemoImageSource>()
+          .where((source) => source.type == MemoImageSourceType.managedMedia)
+          .map((source) => source.sourceId)
+          .toSet();
+      for (final assetId in draftAssetIds) {
+        _repository?.deleteManagedMediaAsset(assetId);
+      }
+    }
     super.dispose();
   }
 
@@ -355,6 +567,30 @@ class _ConceptEditorScreenState extends State<ConceptEditorScreen> {
     );
     try {
       await _repository!.saveConcept(saved);
+      _conceptPersisted = true;
+      await _repository!.saveConceptMemo(saved.id, _memoDraft);
+      for (var i = 0; i < _checklistDraft.length; i++) {
+        final item = _checklistDraft[i];
+        await _repository!.saveConceptChecklistItem(ConceptChecklistItem(
+            id: item.id,
+            conceptId: item.conceptId,
+            text: item.text,
+            order: i,
+            isDone: item.isDone,
+            completedAt: item.completedAt));
+      }
+      final currentChecklistIds =
+          _checklistDraft.map((item) => item.id).toSet();
+      for (final removedId
+          in _originalChecklistIds.difference(currentChecklistIds)) {
+        await _repository!.deleteConceptChecklistItem(removedId);
+      }
+      for (final text in _checklistTemplateDrafts
+          .where((text) => _checklistDraft.any((item) => item.text == text))) {
+        final now = DateTime.now();
+        await _repository!.saveChecklistTemplate(ChecklistTemplate(
+            id: const Uuid().v4(), text: text, createdAt: now, updatedAt: now));
+      }
       if (!mounted) return;
       setState(() {
         _concept = saved;
@@ -367,9 +603,11 @@ class _ConceptEditorScreenState extends State<ConceptEditorScreen> {
       return;
     } catch (_) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not save this Concept.')),
-      );
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(_conceptPersisted
+            ? 'Concept saved, but its memo could not be saved. Try Save Concept again.'
+            : 'Could not save this Concept.'),
+      ));
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -512,8 +750,12 @@ class _ConceptEditorScreenState extends State<ConceptEditorScreen> {
         actions: [
           TextButton(
             key: const Key('save-concept'),
-            onPressed: _saving ? null : _save,
-            child: Text(_saving ? 'Saving…' : 'Save'),
+            onPressed: _saving || !_memoDraftLoaded ? null : _save,
+            child: Text(_saving
+                ? 'Saving…'
+                : _memoDraftLoading
+                    ? 'Loading…'
+                    : 'Save'),
           ),
         ],
       ),
@@ -604,7 +846,51 @@ class _ConceptEditorScreenState extends State<ConceptEditorScreen> {
               ),
             ),
             const SizedBox(height: 16),
-            const ShootMemoReaderCard(),
+            if (_memoDraftLoaded)
+              ShootMemoReaderCard(
+                conceptId: _concept.id,
+                isDraft: true,
+                draftMemo: _memoDraft,
+                draftChecklist: _checklistDraft,
+                draftChecklistTemplateTexts: _checklistTemplateDrafts,
+                onDraftChanged: (memo, items, checklistTemplateTexts) {
+                  final oldAssetIds = _memoDraft.blocks
+                      .map((block) => block.imageSource)
+                      .whereType<MemoImageSource>()
+                      .where((source) =>
+                          source.type == MemoImageSourceType.managedMedia)
+                      .map((source) => source.sourceId)
+                      .toSet();
+                  final newAssetIds = memo.blocks
+                      .map((block) => block.imageSource)
+                      .whereType<MemoImageSource>()
+                      .where((source) =>
+                          source.type == MemoImageSourceType.managedMedia)
+                      .map((source) => source.sourceId)
+                      .toSet();
+                  for (final removedId in oldAssetIds.difference(newAssetIds)) {
+                    _repository?.deleteManagedMediaAsset(removedId);
+                  }
+                  setState(() {
+                    _memoDraft = memo;
+                    _checklistDraft = items;
+                    _checklistTemplateDrafts
+                      ..clear()
+                      ..addAll(checklistTemplateTexts);
+                  });
+                },
+              )
+            else
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 20),
+                child: _memoDraftLoading
+                    ? const Center(child: CircularProgressIndicator())
+                    : TextButton.icon(
+                        onPressed: _loadMemoDraft,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Retry loading memo'),
+                      ),
+              ),
             const SizedBox(height: 22),
             Text('Details', style: Theme.of(context).textTheme.titleSmall),
             const SizedBox(height: 8),

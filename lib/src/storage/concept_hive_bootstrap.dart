@@ -19,6 +19,9 @@ void registerConceptHiveAdapters() {
   _register(ShootMemoAdapter());
   _register(ShootMemoBlockAdapter());
   _register(ManagedMediaAssetAdapter());
+  _register(MemoTemplateAdapter());
+  _register(ChecklistTemplateAdapter());
+  _register(ConceptChecklistItemAdapter());
 }
 
 void _register<T>(TypeAdapter<T> adapter) {
@@ -42,15 +45,62 @@ Future<void> openConceptHiveBoxes() async {
   await Hive.openBox<ManagedMediaAsset>(ConceptHiveBoxes.managedMediaAssets);
   final cameraPreferences =
       await Hive.openBox<dynamic>(ConceptHiveBoxes.cameraPreferences);
-  // The marker proves every Concept box opened successfully. It intentionally
-  // lives in a new box, so upgrading never rewrites legacy records.
-  if (!cameraPreferences.containsKey(_storageVersionKey)) {
-    await cameraPreferences.put(_storageVersionKey, _storageVersion);
-  }
+  await Hive.openBox<MemoTemplate>(ConceptHiveBoxes.memoTemplates);
+  await Hive.openBox<ChecklistTemplate>(ConceptHiveBoxes.checklistTemplates);
+  await Hive.openBox<ConceptChecklistItem>(
+      ConceptHiveBoxes.conceptChecklistItems);
+  await _migrateMemoV1ToV2(cameraPreferences);
 }
 
 const String _storageVersionKey = 'concept_storage_schema_version';
-const int _storageVersion = 1;
+const int _storageVersion = 2;
+
+Future<void> _migrateMemoV1ToV2(Box<dynamic> metadata) async {
+  final version = metadata.get(_storageVersionKey) as int? ?? 1;
+  if (version >= 2) return;
+  final concepts = Hive.box<Concept>(ConceptHiveBoxes.concepts);
+  final memos = Hive.box<ShootMemo>(ConceptHiveBoxes.shootMemo);
+  final templates = Hive.box<MemoTemplate>(ConceptHiveBoxes.memoTemplates);
+  final legacy = memos.get('global');
+  if (legacy != null && legacy.blocks.isNotEmpty) {
+    const id = 'legacy-general-shoot-memo';
+    final created = concepts.values.isEmpty
+        ? DateTime.now()
+        : concepts.values.first.createdAt;
+    if (!templates.containsKey(id)) {
+      await templates.put(
+          id,
+          MemoTemplate(
+              id: id,
+              title: 'General shoot memo',
+              body: legacy,
+              createdAt: created,
+              updatedAt: DateTime.now()));
+    }
+    for (final concept in concepts.values) {
+      final key = 'concept:${concept.id}';
+      if (memos.containsKey(key)) continue;
+      final blocks = <ShootMemoBlock>[];
+      for (var i = 0; i < legacy.blocks.length; i++) {
+        final block = legacy.blocks[i];
+        final blockId = 'migrated-${concept.id}-$i';
+        if (block.type == ShootMemoBlockType.image) {
+          blocks.add(ShootMemoBlock.image(
+              id: blockId, imageSource: block.imageSource!));
+        } else if (block.type == ShootMemoBlockType.list) {
+          blocks.add(ShootMemoBlock.list(
+              id: blockId, text: block.text, bold: block.bold));
+        } else {
+          blocks.add(ShootMemoBlock.paragraph(
+              id: blockId, text: block.text, bold: block.bold));
+        }
+      }
+      await memos.put(key, ShootMemo(blocks: blocks));
+    }
+  }
+  // Commit marker last; a failed box write leaves migration retryable.
+  await metadata.put(_storageVersionKey, _storageVersion);
+}
 
 /// The sole app-level construction point for durable Concept storage. Keeping
 /// it next to box bootstrap prevents future UI work from accidentally falling
@@ -71,6 +121,11 @@ HiveConceptRepository createHiveConceptRepository({
       assets: Hive.box<ManagedMediaAsset>(
         ConceptHiveBoxes.managedMediaAssets,
       ),
+      memoTemplates: Hive.box<MemoTemplate>(ConceptHiveBoxes.memoTemplates),
+      checklistTemplates:
+          Hive.box<ChecklistTemplate>(ConceptHiveBoxes.checklistTemplates),
+      checklistItems: Hive.box<ConceptChecklistItem>(
+          ConceptHiveBoxes.conceptChecklistItems),
       lifecycle: Hive.box<dynamic>(ConceptHiveBoxes.cameraPreferences),
       documentsDirectory: documentsDirectory,
       photoExists: photoExists,

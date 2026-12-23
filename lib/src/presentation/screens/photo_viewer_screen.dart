@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 
@@ -31,6 +32,7 @@ import 'package:photographers_reference_app/src/utils/longpress_vibrating.dart';
 import 'package:photographers_reference_app/src/utils/media_file_name_helper.dart';
 import 'package:photographers_reference_app/src/utils/photo_path_helper.dart';
 import 'package:photographers_reference_app/src/utils/platform_utils.dart';
+import 'package:photographers_reference_app/src/utils/photo_file_overwrite.dart';
 import 'package:photographers_reference_app/src/presentation/theme/app_theme.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -66,11 +68,23 @@ class PhotoViewerScreen extends StatefulWidget {
   /// shared viewer otherwise remains unchanged and never advertises a camera.
   final CameraReferenceContext? cameraReferenceContext;
 
+  /// Concept viewers keep the shared chrome but replace destructive gallery
+  /// actions with membership-aware operations supplied by the Concept screen.
+  final Future<bool> Function(Photo photo)? onRemoveFromConcept;
+  final Future<void> Function(Photo photo)? onAddToConceptCollage;
+
+  /// The Concept desktop surface is a transient overlay, not a destination in
+  /// the app shell. The common viewer keeps its actions and gallery logic.
+  final bool conceptOverlay;
+
   const PhotoViewerScreen({
     Key? key,
     required this.photos,
     required this.initialIndex,
     this.cameraReferenceContext,
+    this.onRemoveFromConcept,
+    this.onAddToConceptCollage,
+    this.conceptOverlay = false,
   }) : super(key: key);
 
   @override
@@ -79,6 +93,7 @@ class PhotoViewerScreen extends StatefulWidget {
 
 class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   static const _prefSidebarOpen = 'macos.sidebar.open';
+  static const _prefConceptThumbnailStrip = 'concept.viewer.thumbnailStrip';
   // ---------------- Controllers и переменные ----------------
   late PageController _pageController;
   late ScrollController _thumbnailScrollController;
@@ -109,6 +124,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   final FocusNode _focusNode = FocusNode(debugLabel: 'PhotoViewerFocusNode');
   bool _preventAutoScroll = false; // поле класса
   bool _sidebarOpen = true;
+  bool _conceptThumbnailStrip = false;
 
   int _nonce(Photo p) => _reloadNonce[p.id] ?? 0;
   bool get _isDesktop => isDesktopPlatform;
@@ -247,6 +263,8 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     if (!mounted) return;
     setState(() {
       _sidebarOpen = prefs.getBool(_prefSidebarOpen) ?? true;
+      _conceptThumbnailStrip =
+          prefs.getBool(_prefConceptThumbnailStrip) ?? false;
     });
   }
 
@@ -257,6 +275,19 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     });
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_prefSidebarOpen, next);
+  }
+
+  Future<void> _toggleConceptThumbnailStrip() async {
+    final next = !_conceptThumbnailStrip;
+    setState(() => _conceptThumbnailStrip = next);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_prefConceptThumbnailStrip, next);
+  }
+
+  bool get _editingText {
+    final focusContext = FocusManager.instance.primaryFocus?.context;
+    return focusContext?.widget is EditableText ||
+        focusContext?.findAncestorWidgetOfExactType<EditableText>() != null;
   }
 
   // ------------------------------------------------------------------
@@ -327,6 +358,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     if (_currentIndex < widget.photos.length - 1) {
       setState(() {
         _currentIndex++;
+        _scaleStateController.scaleState = PhotoViewScaleState.initial;
         _pageController.jumpToPage(_currentIndex);
       });
     }
@@ -336,6 +368,7 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     if (_currentIndex > 0) {
       setState(() {
         _currentIndex--;
+        _scaleStateController.scaleState = PhotoViewScaleState.initial;
         _pageController.jumpToPage(_currentIndex);
       });
     }
@@ -365,6 +398,29 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
         _currentIndex = widget.photos.length - 1;
       }
 
+      _pageController.jumpToPage(_currentIndex);
+      _isFlipped = false;
+    });
+  }
+
+  Future<void> _removeFromConcept(Photo photo) async {
+    final remove = widget.onRemoveFromConcept;
+    if (remove == null) return;
+    final removed = await remove(photo);
+    if (!removed) return;
+    if (!mounted) return;
+    final photoIndex = widget.photos.indexWhere((item) => item.id == photo.id);
+    if (photoIndex < 0) return;
+    setState(() {
+      widget.photos.removeAt(photoIndex);
+      if (widget.photos.isEmpty) {
+        Navigator.of(context).pop();
+        return;
+      }
+      if (photoIndex < _currentIndex) _currentIndex--;
+      if (_currentIndex >= widget.photos.length) {
+        _currentIndex = widget.photos.length - 1;
+      }
       _pageController.jumpToPage(_currentIndex);
       _isFlipped = false;
     });
@@ -701,13 +757,9 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   ) async {
     final String fullPath = _resolvePhotoPath(photo);
 
-    await File(fullPath).writeAsBytes(bytes);
+    await overwritePhotoFile(path: fullPath, bytes: bytes);
 
-    final provider = FileImage(File(fullPath));
-
-    PaintingBinding.instance.imageCache.evict(provider);
-
-    // 3) Бамп nonce, чтобы дерево точно пересоздалось
+    // Bump the nonce so the current PhotoView builds a fresh image stream.
     setState(() {
       _bumpNonce(photo);
     });
@@ -778,7 +830,8 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
     final isSelected = _selectedPhotos.contains(currentPhoto);
     final sizeLabel = _fileSizeLabel(currentPhoto);
     final commentText = (currentPhoto.comment ?? '').trim();
-    final sidebarVisible = _showActions && _sidebarOpen;
+    final sidebarVisible =
+        _showActions && _sidebarOpen && !widget.conceptOverlay;
     if (_showActions) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _updateBottomBarHeight();
@@ -806,12 +859,14 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
         actions: {
           ArrowLeftIntent: CallbackAction<ArrowLeftIntent>(
             onInvoke: (ArrowLeftIntent intent) {
+              if (_editingText) return null;
               _goToPreviousPhoto();
               return null;
             },
           ),
           ArrowRightIntent: CallbackAction<ArrowRightIntent>(
             onInvoke: (ArrowRightIntent intent) {
+              if (_editingText) return null;
               _goToNextPhoto();
               return null;
             },
@@ -851,7 +906,9 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
             return KeyEventResult.ignored;
           },
           child: Scaffold(
-            backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+            backgroundColor: widget.conceptOverlay
+                ? Colors.transparent
+                : Theme.of(context).scaffoldBackgroundColor,
             extendBodyBehindAppBar: !_isDesktop,
             appBar: _showActions
                 ? (_isDesktop
@@ -881,6 +938,8 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                             Navigator.pushNamed(context, '/all_photos'),
                         onCollages: () =>
                             Navigator.pushNamed(context, '/my_collages'),
+                        onConcepts: () =>
+                            Navigator.pushNamed(context, '/concepts'),
                         onTags: () => Navigator.pushNamed(context, '/all_tags'),
                         onSettings: _openSettings,
                         title: 'Viewer',
@@ -911,6 +970,17 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                               _ViewerTopIcon(
                                 icon: Iconsax.arrange_circle,
                                 onTap: _flipPhoto,
+                              ),
+                            ],
+                            if (widget.conceptOverlay &&
+                                widget.photos.length > 1) ...[
+                              const SizedBox(width: 8),
+                              _ViewerTopIcon(
+                                icon: _conceptThumbnailStrip
+                                    ? Icons.view_agenda_outlined
+                                    : Icons.view_carousel_outlined,
+                                onTap: () =>
+                                    unawaited(_toggleConceptThumbnailStrip()),
                               ),
                             ],
                           ],
@@ -978,187 +1048,213 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
                       ))
                 : null,
             body: _isDesktop
-                ? Row(
-                    children: [
-                      AnimatedContainer(
-                        width: sidebarVisible ? MacosSidebar.preferredWidth : 0,
-                        duration: const Duration(milliseconds: 200),
-                        curve: Curves.easeOut,
-                        child: sidebarVisible
-                            ? MacosSidebar(
-                                onMain: () =>
-                                    Navigator.of(context).pushAndRemoveUntil(
-                                  MaterialPageRoute(
-                                    builder: (_) => const MainScreen(),
-                                  ),
-                                  (_) => false,
-                                ),
-                                onAllPhotos: () =>
-                                    Navigator.pushNamed(context, '/all_photos'),
-                                onCollages: () => Navigator.pushNamed(
-                                    context, '/my_collages'),
-                                onTags: () =>
-                                    Navigator.pushNamed(context, '/all_tags'),
-                              )
-                            : const SizedBox.shrink(),
-                      ),
-                      Expanded(
-                        child: GestureDetector(
-                          onTap: _toggleActions,
-                          onTapDown: (_) {
-                            if (!_focusNode.hasFocus) {
-                              _focusNode.requestFocus();
-                            }
-                          },
-                          onLongPress: () {
-                            vibrate();
-                            _enableSelectPhotoMode(!_selectPhotoMode);
-                          },
-                          onVerticalDragEnd: (details) {
-                            if (_isDesktop) return;
+                ? Padding(
+                    padding: widget.conceptOverlay
+                        ? const EdgeInsets.fromLTRB(32, 18, 32, 32)
+                        : EdgeInsets.zero,
+                    child: Material(
+                      clipBehavior: Clip.antiAlias,
+                      color: Theme.of(context).scaffoldBackgroundColor,
+                      borderRadius: widget.conceptOverlay
+                          ? BorderRadius.circular(16)
+                          : BorderRadius.zero,
+                      child: Row(
+                        children: [
+                          AnimatedContainer(
+                            width: sidebarVisible
+                                ? MacosSidebar.preferredWidth
+                                : 0,
+                            duration: const Duration(milliseconds: 200),
+                            curve: Curves.easeOut,
+                            child: sidebarVisible
+                                ? MacosSidebar(
+                                    onMain: () => Navigator.of(context)
+                                        .pushAndRemoveUntil(
+                                      MaterialPageRoute(
+                                        builder: (_) => const MainScreen(),
+                                      ),
+                                      (_) => false,
+                                    ),
+                                    onAllPhotos: () => Navigator.pushNamed(
+                                        context, '/all_photos'),
+                                    onCollages: () => Navigator.pushNamed(
+                                        context, '/my_collages'),
+                                    onConcepts: () => Navigator.pushNamed(
+                                        context, '/concepts'),
+                                    onTags: () => Navigator.pushNamed(
+                                        context, '/all_tags'),
+                                  )
+                                : const SizedBox.shrink(),
+                          ),
+                          Expanded(
+                            child: GestureDetector(
+                              onTap: _toggleActions,
+                              onTapDown: (_) {
+                                if (!_focusNode.hasFocus) {
+                                  _focusNode.requestFocus();
+                                }
+                              },
+                              onLongPress: () {
+                                vibrate();
+                                _enableSelectPhotoMode(!_selectPhotoMode);
+                              },
+                              onVerticalDragEnd: (details) {
+                                if (_isDesktop) return;
 
-                            const double velocityThreshold = 1000;
-                            if (details.primaryVelocity != null &&
-                                details.primaryVelocity!.abs() >
-                                    velocityThreshold) {
-                              _closeWithAnimation(context);
-                            }
-                          },
-                          child: Stack(
-                            children: [
-                              Positioned.fill(
-                                child: Padding(
-                                  padding: EdgeInsets.only(
-                                    top: _showActions && !_isDesktop
-                                        ? kToolbarHeight +
-                                            MediaQuery.of(context).padding.top
-                                        : 0,
-                                    bottom: _galleryBottomPadding(
-                                        widget.photos[_currentIndex]),
+                                const double velocityThreshold = 1000;
+                                if (details.primaryVelocity != null &&
+                                    details.primaryVelocity!.abs() >
+                                        velocityThreshold) {
+                                  _closeWithAnimation(context);
+                                }
+                              },
+                              child: Stack(
+                                children: [
+                                  Positioned.fill(
+                                    child: Padding(
+                                      padding: EdgeInsets.only(
+                                        top: _showActions && !_isDesktop
+                                            ? kToolbarHeight +
+                                                MediaQuery.of(context)
+                                                    .padding
+                                                    .top
+                                            : 0,
+                                        bottom: _galleryBottomPadding(
+                                            widget.photos[_currentIndex]),
+                                      ),
+                                      child: PhotoGalleryCore(
+                                        photos: widget.photos,
+                                        initialIndex: _currentIndex,
+                                        pageViewScrollable: _pageViewScrollable,
+                                        miniatureWidth: _miniatureWidth,
+                                        thumbnailWidth: _thumbnailWidth,
+                                        nonceOf: _nonce,
+                                        isFlipped: _isFlipped,
+                                        enableKeyboardNavigation: false,
+                                        pageController: _pageController,
+                                        thumbnailController:
+                                            _thumbnailScrollController,
+                                        thumbnailsKey: _thumbnailsKey,
+                                        showThumbnails: _showActions &&
+                                            (!_isDesktop ||
+                                                (widget.conceptOverlay &&
+                                                    _conceptThumbnailStrip)),
+                                        scaleStateController:
+                                            _scaleStateController,
+                                        onTap: _toggleActions,
+                                        onIndexChanged: (index) {
+                                          if (!_preventAutoScroll) {
+                                            _scrollThumbnailsToCenter(index);
+                                          }
+                                          setState(() {
+                                            _currentIndex = index;
+                                            _isFlipped = false;
+                                            _preventAutoScroll = false;
+                                          });
+                                        },
+                                        onThumbnailTap: _onThumbnailTap,
+                                        onThumbnailScrollUpdate: () {
+                                          setState(() {
+                                            _preventAutoScroll = true;
+                                          });
+                                          _onThumbnailScroll();
+                                        },
+                                      ),
+                                    ),
                                   ),
-                                  child: PhotoGalleryCore(
-                                    photos: widget.photos,
-                                    initialIndex: _currentIndex,
-                                    pageViewScrollable: _pageViewScrollable,
-                                    miniatureWidth: _miniatureWidth,
-                                    thumbnailWidth: _thumbnailWidth,
-                                    nonceOf: _nonce,
-                                    isFlipped: _isFlipped,
-                                    enableKeyboardNavigation: false,
-                                    pageController: _pageController,
-                                    thumbnailController:
-                                        _thumbnailScrollController,
-                                    thumbnailsKey: _thumbnailsKey,
-                                    showThumbnails: _showActions && !_isDesktop,
-                                    scaleStateController: _scaleStateController,
-                                    onTap: _toggleActions,
-                                    onIndexChanged: (index) {
-                                      if (!_preventAutoScroll) {
-                                        _scrollThumbnailsToCenter(index);
-                                      }
-                                      setState(() {
-                                        _currentIndex = index;
-                                        _isFlipped = false;
-                                        _preventAutoScroll = false;
-                                      });
-                                    },
-                                    onThumbnailTap: _onThumbnailTap,
-                                    onThumbnailScrollUpdate: () {
-                                      setState(() {
-                                        _preventAutoScroll = true;
-                                      });
-                                      _onThumbnailScroll();
-                                    },
-                                  ),
-                                ),
-                              ),
-                              Positioned(
-                                left: 0,
-                                right: 0,
-                                bottom: _showActions
-                                    ? (_bottomBarHeightPx > 0
-                                            ? _bottomBarHeightPx + 8
-                                            : 200) -
-                                        (isMobilePlatform ? -50.0 : 0.0)
-                                    : 24,
-                                child: IgnorePointer(
-                                  ignoring: true,
-                                  child: Opacity(
-                                    opacity: commentText.isEmpty ? 0.0 : 1.0,
-                                    child: FractionallySizedBox(
-                                      widthFactor: 0.7,
-                                      alignment: Alignment.centerLeft,
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 12,
-                                          vertical: 8,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: Colors.black.withOpacity(0.3),
-                                          borderRadius:
-                                              BorderRadius.circular(12),
-                                        ),
-                                        child: Text(
-                                          commentText,
-                                          style: const TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 13,
-                                            shadows: [
-                                              Shadow(
-                                                color: Colors.black54,
-                                                blurRadius: 6,
-                                                offset: Offset(0, 1),
+                                  Positioned(
+                                    left: 0,
+                                    right: 0,
+                                    bottom: _showActions
+                                        ? (_bottomBarHeightPx > 0
+                                                ? _bottomBarHeightPx + 8
+                                                : 200) -
+                                            (isMobilePlatform ? -50.0 : 0.0)
+                                        : 24,
+                                    child: IgnorePointer(
+                                      ignoring: true,
+                                      child: Opacity(
+                                        opacity:
+                                            commentText.isEmpty ? 0.0 : 1.0,
+                                        child: FractionallySizedBox(
+                                          widthFactor: 0.7,
+                                          alignment: Alignment.centerLeft,
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                              vertical: 8,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color:
+                                                  Colors.black.withOpacity(0.3),
+                                              borderRadius:
+                                                  BorderRadius.circular(12),
+                                            ),
+                                            child: Text(
+                                              commentText,
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 13,
+                                                shadows: [
+                                                  Shadow(
+                                                    color: Colors.black54,
+                                                    blurRadius: 6,
+                                                    offset: Offset(0, 1),
+                                                  ),
+                                                ],
                                               ),
-                                            ],
+                                            ),
                                           ),
                                         ),
                                       ),
                                     ),
                                   ),
-                                ),
-                              ),
-                              if (_showActions)
-                                Positioned(
-                                  bottom: 0,
-                                  left: 0,
-                                  right: 0,
-                                  child: KeyedSubtree(
-                                    key: _bottomBarKey,
-                                    child: _buildBottomBar(currentPhoto),
-                                  ),
-                                ),
-                              if (_showActions && _isDesktop)
-                                Positioned(
-                                  top: MacosTopBar.barHeight + 8,
-                                  right: 12,
-                                  child: Material(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .surface
-                                        .withValues(alpha: 0.9),
-                                    borderRadius: BorderRadius.circular(999),
-                                    child: InkWell(
-                                      borderRadius: BorderRadius.circular(999),
-                                      onTap: () =>
-                                          Navigator.of(context).maybePop(),
-                                      child: Padding(
-                                        padding: const EdgeInsets.all(8),
-                                        child: Icon(
-                                          Icons.close,
-                                          size: 16,
-                                          color: Theme.of(context)
-                                              .colorScheme
-                                              .onSurface,
+                                  if (_showActions)
+                                    Positioned(
+                                      bottom: 0,
+                                      left: 0,
+                                      right: 0,
+                                      child: KeyedSubtree(
+                                        key: _bottomBarKey,
+                                        child: _buildBottomBar(currentPhoto),
+                                      ),
+                                    ),
+                                  if (_showActions && _isDesktop)
+                                    Positioned(
+                                      top: MacosTopBar.barHeight + 8,
+                                      right: 12,
+                                      child: Material(
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .surface
+                                            .withValues(alpha: 0.9),
+                                        borderRadius:
+                                            BorderRadius.circular(999),
+                                        child: InkWell(
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                          onTap: () =>
+                                              Navigator.of(context).maybePop(),
+                                          child: Padding(
+                                            padding: const EdgeInsets.all(8),
+                                            child: Icon(
+                                              Icons.close,
+                                              size: 16,
+                                              color: Theme.of(context)
+                                                  .colorScheme
+                                                  .onSurface,
+                                            ),
+                                          ),
                                         ),
                                       ),
                                     ),
-                                  ),
-                                ),
-                            ],
+                                ],
+                              ),
+                            ),
                           ),
-                        ),
+                        ],
                       ),
-                    ],
+                    ),
                   )
                 : GestureDetector(
                     onTap: _toggleActions,
@@ -1322,7 +1418,12 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
       isSelectionMode: _selectedPhotos.isNotEmpty || _selectPhotoMode,
       enableSelectPhotoMode: () => _enableSelectPhotoMode(!_selectPhotoMode),
       onShare: _shareSelectedPhotos,
-      deletePhoto: () => _deleteImageWithConfirmation(context),
+      deletePhoto: () => widget.onRemoveFromConcept == null
+          ? _deleteImageWithConfirmation(context)
+          : _removeFromConcept(currentPhoto),
+      deleteTooltip: widget.onRemoveFromConcept == null
+          ? 'Delete Image'
+          : 'Remove from Concept',
       onAddToFolder: () {
         // Ваш метод
       },
@@ -1343,8 +1444,28 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
         );
         if (ok) _clearSelection();
       },
-      onAddToCollage: () => _openCollageWithPhotos([currentPhoto]),
-      onAddToCollageMulti: () => _openCollageWithPhotos(_selectedPhotos),
+      onAddToCollage: () {
+        final addToConceptCollage = widget.onAddToConceptCollage;
+        if (addToConceptCollage != null) {
+          unawaited(addToConceptCollage(currentPhoto));
+          return;
+        }
+        _openCollageWithPhotos([currentPhoto]);
+      },
+      onAddToCollageMulti: () {
+        final addToConceptCollage = widget.onAddToConceptCollage;
+        if (addToConceptCollage != null) {
+          unawaited(() async {
+            // The Concept callback captures its Canvas target for each action;
+            // do not fall back to the generic collage picker in this mode.
+            for (final photo in List<Photo>.of(_selectedPhotos)) {
+              await addToConceptCollage(photo);
+            }
+          }());
+          return;
+        }
+        _openCollageWithPhotos(_selectedPhotos);
+      },
       onDownload: () => _downloadOriginalPhoto(currentPhoto),
       onDownloadMulti: _downloadSelectedPhotos,
       onEdit: () => _openEditor(currentPhoto),

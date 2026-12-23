@@ -164,6 +164,7 @@ class _FolderScreenState extends State<FolderScreen> {
       onUpload: _openFolderUpload,
       onAllPhotos: () => Navigator.pushNamed(context, '/all_photos'),
       onCollages: () => Navigator.pushNamed(context, '/my_collages'),
+      onConcepts: () => Navigator.pushNamed(context, '/concepts'),
       onTags: () => Navigator.pushNamed(context, '/all_tags'),
       onSettings: _openSettings,
       title: widget.folder.name,
@@ -220,6 +221,7 @@ class _FolderScreenState extends State<FolderScreen> {
                       Navigator.pushNamed(context, '/all_photos'),
                   onCollages: () =>
                       Navigator.pushNamed(context, '/my_collages'),
+                  onConcepts: () => Navigator.pushNamed(context, '/concepts'),
                   onTags: () => Navigator.pushNamed(context, '/all_tags'),
                 )
               : const SizedBox.shrink(),

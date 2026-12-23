@@ -182,6 +182,8 @@ class _AllPhotosScreenState extends State<AllPhotosScreen> {
                         onAllPhotos: () {},
                         onCollages: () =>
                             Navigator.pushNamed(context, '/my_collages'),
+                        onConcepts: () =>
+                            Navigator.pushNamed(context, '/concepts'),
                         onTags: () => Navigator.pushNamed(context, '/all_tags'),
                         onSettings: _openSettings,
                         rightAfterSettings: _CenterBarIcon(
@@ -212,7 +214,8 @@ class _AllPhotosScreenState extends State<AllPhotosScreen> {
                     ? Row(
                         children: [
                           AnimatedContainer(
-                            width: _sidebarOpen ? MacosSidebar.preferredWidth : 0,
+                            width:
+                                _sidebarOpen ? MacosSidebar.preferredWidth : 0,
                             duration: const Duration(milliseconds: 200),
                             curve: Curves.easeOut,
                             child: _sidebarOpen
@@ -227,6 +230,8 @@ class _AllPhotosScreenState extends State<AllPhotosScreen> {
                                     onAllPhotos: () {},
                                     onCollages: () => Navigator.pushNamed(
                                         context, '/my_collages'),
+                                    onConcepts: () => Navigator.pushNamed(
+                                        context, '/concepts'),
                                     onTags: () => Navigator.pushNamed(
                                         context, '/all_tags'),
                                   )
